@@ -160,6 +160,10 @@ represent published releases.
   per-slot CRC fields while returning aggregate CRC status.
 - Marked hardware/cache dirty state after partial multi-register write failures
   and cleared it only after successful reapply or recovery.
+- Stop recompiling the Arduino framework on every PlatformIO build.
+  `generate_version.py` now also runs as a `post:` script and adds the build
+  time and commit to project sources only. Without the `post:` entry it warns
+  and keeps the old global defines.
 
 ### Removed
 
