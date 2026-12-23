@@ -5,11 +5,173 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## Unreleased
+## [Unreleased]
 
 No GitHub release has been published. All changes below are development work
 for the first intended release, **1.0.0**; previous build numbers did not
 represent published releases.
+
+### Added
+
+- Regression coverage for the staged readiness fixes and the INT hint and CRC
+  counter-veto paths that the earlier suite did not reach. New malformed-frame
+  and example rollback/watch regressions are checked by temporarily removing
+  their production fixes and verifying that the tests fail.
+- `tools/check_ci_action_pins.py`, preserving the one durable guard that lived inside
+  the removed `check_readiness_claims.py`: every GitHub Action must be pinned to a
+  full commit SHA.
+- `docs/code_audit.md`, covering every audit finding, corrected/rejected
+  proposals, verification evidence and remaining hardware limits.
+- Native regressions for timing, readiness, CRC, framing and lifecycle behavior,
+  plus HIL/parser/command-checker regressions discovered by CI.
+
+- Bus-silent `bind()` / `unbind()` lifecycle and a five-instruction
+  `startAttach()` path for sole-owner I2C task integration.
+- Explicit error-reporting `powerDown()` and bus-silent `cancelPollJob()` with
+  partial-write dirty-state provenance.
+- DEVICE_ID-qualified `discover`, complete poll-job commands, runtime color,
+  native-IDF health monitoring, and bounded `selfcheck` parity in both CLIs.
+- Shared example-only fixed line/text storage with overlong-line discard and
+  recovery regressions.
+- SBOS993A device/core/CLI/test feature matrix in
+  `docs/reports/feature-matrix-20260808.md`.
+
+- Poll-chunked job API: `poll(nowMs, maxInstructions)`, `pollBusy()`,
+  `lastPollStatus()`, `startReadSample()`, `startReadBurst()`,
+  `getLastBurst()`, `startConfigureMeasurement()`, and
+  `startResetAndReapply()`.
+- Native tests for shared status+burst read budgets, delay gates, chunked
+  config apply budgets, and failure-stop status reporting.
+- Stable library-owned `errorName()` / `driverStateName()` and `toString()`
+  helpers, including defined fallback names for invalid enum casts.
+- Native tests for coherent sample transfers, FLAGS raw-access side effects,
+  PicoStar INT restrictions, and invalid numeric-helper inputs.
+
+- Production-oriented OPT4001 driver with injected I2C transport, tracked health
+  state, and framework-neutral public headers/source.
+- PicoStar/YMN and SOT-5X3/DTS package support with address validation and
+  package-specific lux scaling.
+- Power-down, continuous, one-shot, and forced-auto-range measurement flows.
+- Decoded sample, FIFO/burst readout, CRC verification policy, raw register
+  helpers, threshold helpers, interrupt presets, and sample-cache helpers.
+- Explicit public contracts for lifecycle, freshness, blocking bounds, FIFO CRC
+  aggregation, dirty hardware/cache state, FLAGS/INT behavior, transport
+  errors, and numeric conversion bounds.
+- Arduino ESP32-S2/S3 diagnostic CLI example and reusable example-local
+  integration helpers.
+- ESP-IDF component metadata, root CMake component support, and a native
+  `examples/esp_idf/basic` diagnostic application using `app_main`,
+  fixed-buffer CLI input, ESP-IDF timer/GPIO APIs, and
+  `driver/i2c_master.h` transport glue.
+- Guard scripts for core framework/timing boundaries, CLI command contracts,
+  ESP-IDF example boundaries, version-header reproducibility, readiness claims,
+  and public API documentation.
+- Hardware-validation procedure, pending hardware-validation log, and optional
+  bounded serial HIL runner for future board evidence capture.
+- Documentation index for release-facing docs, validation evidence, reference
+  material, and historical hardening reports.
+
+### Changed
+
+- Unified author, copyright and contact metadata: THYMOS Solution s.r.o.,
+  Jan Havelka, info@thymos.cz.
+- Centralized the CRC-aware duplicate-counter rule for synchronous sample,
+  burst, slot and poll reads. Existing checksum-invalid counter behavior is
+  preserved, with the invalid-exponent exclusion described above.
+- Clarified pre-clock health timestamps, ungated synchronous readiness before a
+  clock exists, and rounded nominal values on all three full-scale accessors.
+  Integration documentation now agrees with the sample timestamp policy, and
+  the README identifies the existing ESP-IDF target restriction.
+
+- Aligned invalid `Err` and `DriverState` display-name fallbacks with the
+  cross-library `"UNKNOWN"` convention used by mature workspace I2C drivers.
+  Valid enum values, numeric ordering, names, and all driver behavior remain
+  unchanged.
+- Re-audited public status, lifecycle, health, dirty-state, and private
+  raw/tracked/address/config/poll naming against mature peers. Existing names
+  remain the compatible shared vocabulary; no cosmetic API or internal rename
+  was added.
+
+- Aligned private transport-address helpers and example health/status output
+  with the stable library-owned naming used by mature workspace I2C drivers.
+- Reduced example-only health and CLI helpers to the paths exercised by the
+  diagnostic applications, while retaining typed dirty-state visibility.
+- Replaced completed implementation prompts and an empty NOT-RUN HIL report
+  with durable feature, naming, integration, and validation documentation.
+- Updated the fully pinned CI artifact uploader to its Node 24-based release,
+  removing the deprecated Node 20 runtime annotation.
+
+- Diagnostic `stress` and `stress_mix` are finite cooperative owner-loop
+  sessions. Measurement phases use `poll(..., 1)` so a service iteration
+  performs at most one transport callback.
+- The version generator now synchronizes `idf_component.yml`, Doxygen project
+  metadata, and the supported security branch from `library.json`.
+- CLI contracts verify help and handler visibility, fixed-buffer overflow
+  recovery, qualified discovery, owner jobs, health/color parity, and absence
+  of superseded blocking stress handlers.
+
+- Non-burst raw register-window reads now issue one bounded transaction per
+  16-bit register, preserving contiguous byte semantics without hardware
+  pointer auto-increment.
+- Arduino and native ESP-IDF CLIs now share the documented conversion-start
+  acceptance/readiness flow, latest-register `raw` semantics, register-byte
+  formatting, and stronger executable command-contract checks.
+- Native ESP-IDF `stress_mix` and `selftest` now exercise bounded mixed
+  operations instead of aliases/minimal placeholders.
+- Lux-to-threshold conversion rounds to the nearest representable register
+  quantum.
+
+- `readBurst()` now shares the tracked RESULT/FIFO burst block decoder used by
+  poll-chunked sample jobs and caches the most recently completed burst frame.
+- `tryReadSample()` is documented as a synchronous diagnostic/convenience path,
+  not an instruction-budgeted poll job.
+- Arduino and native ESP-IDF diagnostics now share library-owned status/state
+  names. The native IDF CLI adds bounded address/package selection, blocking and
+  poll-friendly reads, FIFO slots, watch/stop, decoded configuration, threshold
+  conversion, interrupt presets, timing/scaling, raw registers, and colorized
+  sectioned help.
+- PlatformIO pins the Arduino platform to pioarduino `55.03.311` and native
+  tests to `platformio/native@1.2.1` for reproducible workspace builds.
+- CI uses the stable Ubuntu 24.04 runner, PlatformIO Core `6.1.19`, and
+  full-commit action pins; guard/package/HIL parser gates are enforced in the
+  workflow.
+
+- Removed Arduino `millis()` and `yield()` fallbacks from the driver core;
+  applications provide `Config::nowMs` and optional `Config::cooperativeYield`
+  when blocking helpers need wall-clock time or cooperative scheduling.
+- Standardized health behavior on latched `OFFLINE`: normal public I2C APIs
+  return `BUSY` and do not touch the bus until `recover()` succeeds.
+- Reworked the ESP-IDF example from an Arduino compatibility path into a native
+  ESP-IDF diagnostic CLI while preserving command parity through repo-local
+  contract checks.
+- Expanded the Arduino diagnostic CLI with version, reset/recover, decoded
+  config/ID, threshold, FIFO, INT, helper-conversion, health, stress, self-test,
+  watch, and status commands.
+- Made `include/OPT4001/Version.h` deterministic, generated from
+  `library.json`, and intentionally tracked so clean manual, CMake, and ESP-IDF
+  consumers can include `OPT4001/OPT4001.h` without PlatformIO generation.
+- Updated README, metadata, SECURITY, assumptions, and reports to distinguish
+  local source/build evidence from pending real-device and pure ESP-IDF build
+  evidence.
+- Narrowed Doxygen inputs to maintained API and reference documents so
+  generated docs do not promote historical audit reports as primary API pages.
+
+### Removed
+
+- `docs/CODE_AUDIT_REVIEW.md`, superseded by `docs/code_audit.md`.
+- Broken example `LOG_SERIAL` indirection, unused serial initialization and bus
+  recovery helpers, duplicate color helpers, and resident poll-step burst scratch.
+- The closed `AUDIT-FINDINGS.md` work list; its verification and dispositions
+  are recorded in `docs/code_audit.md`.
+- Dead code: an unreachable `lsb > 0.0f` branch in `luxToThreshold()` that also hid
+  the range check; `examples/common/TransportAdapter.h`, an alias namespace nothing
+  included; and roughly 110 lines in `scripts/generate_version.py` copied from an
+  unrelated project and gated on the checkout being named `tunnelmonitor`.
+- Documentation and tooling left over from an agent-driven hardening campaign:
+  `docs/reports/` (three dated audit reports), `docs/validation/validation-status.md`,
+  `tools/check_readiness_claims.py` and `tools/check_public_api_docs.py`. The latter
+  two pinned exact README headings, a GitHub Actions run number, dated report
+  filenames and exact Doxygen phrasing, which made honest documentation edits fail CI.
 
 ### Fixed
 
@@ -165,169 +327,7 @@ represent published releases.
   time and commit to project sources only. Without the `post:` entry it warns
   and keeps the old global defines.
 
-### Removed
-
-- `docs/CODE_AUDIT_REVIEW.md`, superseded by `docs/code_audit.md`.
-- Broken example `LOG_SERIAL` indirection, unused serial initialization and bus
-  recovery helpers, duplicate color helpers, and resident poll-step burst scratch.
-- The closed `AUDIT-FINDINGS.md` work list; its verification and dispositions
-  are recorded in `docs/code_audit.md`.
-- Dead code: an unreachable `lsb > 0.0f` branch in `luxToThreshold()` that also hid
-  the range check; `examples/common/TransportAdapter.h`, an alias namespace nothing
-  included; and roughly 110 lines in `scripts/generate_version.py` copied from an
-  unrelated project and gated on the checkout being named `tunnelmonitor`.
-- Documentation and tooling left over from an agent-driven hardening campaign:
-  `docs/reports/` (three dated audit reports), `docs/validation/validation-status.md`,
-  `tools/check_readiness_claims.py` and `tools/check_public_api_docs.py`. The latter
-  two pinned exact README headings, a GitHub Actions run number, dated report
-  filenames and exact Doxygen phrasing, which made honest documentation edits fail CI.
-
-### Added
-
-- Regression coverage for the staged readiness fixes and the INT hint and CRC
-  counter-veto paths that the earlier suite did not reach. New malformed-frame
-  and example rollback/watch regressions are checked by temporarily removing
-  their production fixes and verifying that the tests fail.
-- `tools/check_ci_action_pins.py`, preserving the one durable guard that lived inside
-  the removed `check_readiness_claims.py`: every GitHub Action must be pinned to a
-  full commit SHA.
-- `docs/code_audit.md`, covering every audit finding, corrected/rejected
-  proposals, verification evidence and remaining hardware limits.
-- Native regressions for timing, readiness, CRC, framing and lifecycle behavior,
-  plus HIL/parser/command-checker regressions discovered by CI.
-
-- Bus-silent `bind()` / `unbind()` lifecycle and a five-instruction
-  `startAttach()` path for sole-owner I2C task integration.
-- Explicit error-reporting `powerDown()` and bus-silent `cancelPollJob()` with
-  partial-write dirty-state provenance.
-- DEVICE_ID-qualified `discover`, complete poll-job commands, runtime color,
-  native-IDF health monitoring, and bounded `selfcheck` parity in both CLIs.
-- Shared example-only fixed line/text storage with overlong-line discard and
-  recovery regressions.
-- SBOS993A device/core/CLI/test feature matrix in
-  `docs/reports/feature-matrix-20260808.md`.
-
-- Poll-chunked job API: `poll(nowMs, maxInstructions)`, `pollBusy()`,
-  `lastPollStatus()`, `startReadSample()`, `startReadBurst()`,
-  `getLastBurst()`, `startConfigureMeasurement()`, and
-  `startResetAndReapply()`.
-- Native tests for shared status+burst read budgets, delay gates, chunked
-  config apply budgets, and failure-stop status reporting.
-- Stable library-owned `errorName()` / `driverStateName()` and `toString()`
-  helpers, including defined fallback names for invalid enum casts.
-- Native tests for coherent sample transfers, FLAGS raw-access side effects,
-  PicoStar INT restrictions, and invalid numeric-helper inputs.
-
-- Production-oriented OPT4001 driver with injected I2C transport, tracked health
-  state, and framework-neutral public headers/source.
-- PicoStar/YMN and SOT-5X3/DTS package support with address validation and
-  package-specific lux scaling.
-- Power-down, continuous, one-shot, and forced-auto-range measurement flows.
-- Decoded sample, FIFO/burst readout, CRC verification policy, raw register
-  helpers, threshold helpers, interrupt presets, and sample-cache helpers.
-- Explicit public contracts for lifecycle, freshness, blocking bounds, FIFO CRC
-  aggregation, dirty hardware/cache state, FLAGS/INT behavior, transport
-  errors, and numeric conversion bounds.
-- Arduino ESP32-S2/S3 diagnostic CLI example and reusable example-local
-  integration helpers.
-- ESP-IDF component metadata, root CMake component support, and a native
-  `examples/esp_idf/basic` diagnostic application using `app_main`,
-  fixed-buffer CLI input, ESP-IDF timer/GPIO APIs, and
-  `driver/i2c_master.h` transport glue.
-- Guard scripts for core framework/timing boundaries, CLI command contracts,
-  ESP-IDF example boundaries, version-header reproducibility, readiness claims,
-  and public API documentation.
-- Hardware-validation procedure, pending hardware-validation log, and optional
-  bounded serial HIL runner for future board evidence capture.
-- Documentation index for release-facing docs, validation evidence, reference
-  material, and historical hardening reports.
-
-### Changed
-
-- Unified author, copyright and contact metadata: THYMOS Solution s.r.o.,
-  Jan Havelka, info@thymos.cz.
-- Centralized the CRC-aware duplicate-counter rule for synchronous sample,
-  burst, slot and poll reads. Existing checksum-invalid counter behavior is
-  preserved, with the invalid-exponent exclusion described above.
-- Clarified pre-clock health timestamps, ungated synchronous readiness before a
-  clock exists, and rounded nominal values on all three full-scale accessors.
-  Integration documentation now agrees with the sample timestamp policy, and
-  the README identifies the existing ESP-IDF target restriction.
-
-- Aligned invalid `Err` and `DriverState` display-name fallbacks with the
-  cross-library `"UNKNOWN"` convention used by mature workspace I2C drivers.
-  Valid enum values, numeric ordering, names, and all driver behavior remain
-  unchanged.
-- Re-audited public status, lifecycle, health, dirty-state, and private
-  raw/tracked/address/config/poll naming against mature peers. Existing names
-  remain the compatible shared vocabulary; no cosmetic API or internal rename
-  was added.
-
-- Aligned private transport-address helpers and example health/status output
-  with the stable library-owned naming used by mature workspace I2C drivers.
-- Reduced example-only health and CLI helpers to the paths exercised by the
-  diagnostic applications, while retaining typed dirty-state visibility.
-- Replaced completed implementation prompts and an empty NOT-RUN HIL report
-  with durable feature, naming, integration, and validation documentation.
-- Updated the fully pinned CI artifact uploader to its Node 24-based release,
-  removing the deprecated Node 20 runtime annotation.
-
-- Diagnostic `stress` and `stress_mix` are finite cooperative owner-loop
-  sessions. Measurement phases use `poll(..., 1)` so a service iteration
-  performs at most one transport callback.
-- The version generator now synchronizes `idf_component.yml`, Doxygen project
-  metadata, and the supported security branch from `library.json`.
-- CLI contracts verify help and handler visibility, fixed-buffer overflow
-  recovery, qualified discovery, owner jobs, health/color parity, and absence
-  of superseded blocking stress handlers.
-
-- Non-burst raw register-window reads now issue one bounded transaction per
-  16-bit register, preserving contiguous byte semantics without hardware
-  pointer auto-increment.
-- Arduino and native ESP-IDF CLIs now share the documented conversion-start
-  acceptance/readiness flow, latest-register `raw` semantics, register-byte
-  formatting, and stronger executable command-contract checks.
-- Native ESP-IDF `stress_mix` and `selftest` now exercise bounded mixed
-  operations instead of aliases/minimal placeholders.
-- Lux-to-threshold conversion rounds to the nearest representable register
-  quantum.
-
-- `readBurst()` now shares the tracked RESULT/FIFO burst block decoder used by
-  poll-chunked sample jobs and caches the most recently completed burst frame.
-- `tryReadSample()` is documented as a synchronous diagnostic/convenience path,
-  not an instruction-budgeted poll job.
-- Arduino and native ESP-IDF diagnostics now share library-owned status/state
-  names. The native IDF CLI adds bounded address/package selection, blocking and
-  poll-friendly reads, FIFO slots, watch/stop, decoded configuration, threshold
-  conversion, interrupt presets, timing/scaling, raw registers, and colorized
-  sectioned help.
-- PlatformIO pins the Arduino platform to pioarduino `55.03.311` and native
-  tests to `platformio/native@1.2.1` for reproducible workspace builds.
-- CI uses the stable Ubuntu 24.04 runner, PlatformIO Core `6.1.19`, and
-  full-commit action pins; guard/package/HIL parser gates are enforced in the
-  workflow.
-
-- Removed Arduino `millis()` and `yield()` fallbacks from the driver core;
-  applications provide `Config::nowMs` and optional `Config::cooperativeYield`
-  when blocking helpers need wall-clock time or cooperative scheduling.
-- Standardized health behavior on latched `OFFLINE`: normal public I2C APIs
-  return `BUSY` and do not touch the bus until `recover()` succeeds.
-- Reworked the ESP-IDF example from an Arduino compatibility path into a native
-  ESP-IDF diagnostic CLI while preserving command parity through repo-local
-  contract checks.
-- Expanded the Arduino diagnostic CLI with version, reset/recover, decoded
-  config/ID, threshold, FIFO, INT, helper-conversion, health, stress, self-test,
-  watch, and status commands.
-- Made `include/OPT4001/Version.h` deterministic, generated from
-  `library.json`, and intentionally tracked so clean manual, CMake, and ESP-IDF
-  consumers can include `OPT4001/OPT4001.h` without PlatformIO generation.
-- Updated README, metadata, SECURITY, assumptions, and reports to distinguish
-  local source/build evidence from pending real-device and pure ESP-IDF build
-  evidence.
-- Narrowed Doxygen inputs to maintained API and reference documents so
-  generated docs do not promote historical audit reports as primary API pages.
-
-### Known Limitations
+**Known Limitations**
 
 - No completed real-device smoke, optical reference, address-pin matrix, INT
   capture, FIFO physical timing/order, or fault/recovery logs are included.
