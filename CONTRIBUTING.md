@@ -1,100 +1,48 @@
-# Contributing
+# Contributing to OPT4001
 
-Thank you for considering contributing to this project.
+Read [AGENTS.md](https://github.com/janhavelka/OPT4001/blob/main/AGENTS.md)
+before changing the driver. Keep each pull
+request focused and use a descriptive [Conventional Commits](https://www.conventionalcommits.org/)
+message. Discuss breaking API changes and new dependencies first.
 
-**Read [AGENTS.md](AGENTS.md) before touching `include/` or `src/`.** It holds the
-binding rules for this repository: the core stays framework-neutral (no Arduino,
-ESP-IDF, FreeRTOS, `Wire`, `String`, or logging), I2C is injected and non-owning,
-every fallible API returns `Status`, and there is no heap allocation, `delay()`,
-or unbounded loop in steady-state driver code. CI enforces several of these.
+## Code and tests
 
-## Quick Start
+- Keep `include/OPT4001/` and `src/` framework-neutral. The application owns
+  I2C, pins, locking and scheduling. Use the existing callbacks and `Status`
+  diagnostics. Keep steady-state work bounded and allocation-free.
+- Use C++17 and the repository's [.clang-format](.clang-format). Use
+  `_camelCase` for members, `camelCase` for functions and `CAPS_CASE` for
+  `static constexpr` constants.
+- Add a regression for changed behaviour. Driver tests use a fake transport in
+  [test/test_basic.cpp](test/test_basic.cpp). CLI and tooling tests live in
+  [tools](tools). Check both diagnostic CLIs when changing a command.
+- Update the Doxygen contract and relevant guides. Record user-visible changes
+  under [Unreleased](CHANGELOG.md#unreleased). Keep hardware claims tied to
+  [captured evidence](docs/validation/hardware-validation-procedure.md).
 
-1. Fork the repository.
-2. Create a feature branch: `git checkout -b feature/my-feature`.
-3. Make your changes.
-4. Run the gates below.
-5. Commit with a [Conventional Commits](https://www.conventionalcommits.org/)
-   message: `git commit -m "fix: reject inverted threshold windows"`.
-6. Push and open a Pull Request.
+## Before opening a pull request
 
-## Before You Open A PR
+Run the [local checks](docs/validation/release-checklist.md#local-checks),
+including Python test discovery, the native tests, the strict C++ build and
+the packaged consumer. Check the Arduino and [native ESP-IDF targets](docs/integration/esp-idf.md#builds)
+for affected examples. On Windows use `.\scripts\pio.cmd` to select the
+VS Code-managed PlatformIO installation.
 
-CI runs all of the following, and every one of them can fail your PR. Run them
-locally first. On Windows use `.\scripts\pio.cmd` instead of `pio`; it selects
-the existing VS Code-managed PlatformIO Core.
+Review the [CI workflow](.github/workflows/ci.yml) and run `git diff --check`.
+CI also checks for unexpected changes to tracked files after generation.
+Include the commands you ran and any checks you could not run in your PR.
+
+## Generated files
+
+`library.json` owns the development version. For a version change, update
+the manifest and run both commands from the repository root.
 
 ```sh
-python tools/check_core_timing_guard.py        # core stays framework-neutral
-python tools/check_cli_contract.py             # Arduino example command contract
-python tools/check_ci_action_pins.py           # actions pinned to commit SHAs
-python tools/check_idf_example_contract.py     # native ESP-IDF example boundary
-python tools/check_version_header_contract.py  # generated version header shape
-python tools/check_clean_consumer_package.py   # packaged library imports cleanly
-python scripts/generate_version.py check       # generated files are in sync
-python tools/hil_opt4001_runner.py --parser-self-test
-python tools/test_hil_opt4001_runner_parser.py
-
-pio test -e native                             # fake-transport unit tests
-pio run -e native_core_no_arduino              # strict -Werror framework-neutral build
-pio run -e esp32s3dev
-pio run -e esp32s2dev
-pio pkg pack                                   # then delete the OPT4001-*.tar.gz
+python scripts/generate_version.py sync
+python scripts/generate_version.py check
 ```
 
-CI also finishes with `git diff --check` and `git diff --exit-code`, so **any**
-uncommitted change a generator produces fails the build.
-
-### Generated files — never hand-edit
-
-`library.json` is the single version source of truth. `scripts/generate_version.py`
-regenerates all of these from it:
-
-- `include/OPT4001/Version.h`
-- `idf_component.yml` (`version:`)
-- `Doxyfile` (`PROJECT_NUMBER`)
-- `SECURITY.md` (the supported-version row)
-
-To change the version, edit `library.json` (or use
-`python scripts/generate_version.py bump patch|minor|major`) and then run
-`python scripts/generate_version.py sync`.
-
-## Guidelines
-
-### Code Style
-
-- Follow the existing style; `.clang-format` is authoritative.
-- C++17. The core must also compile clean under
-  `-Wall -Wextra -Wpedantic -Wconversion -Wsign-conversion -Werror`
-  (that is what `native_core_no_arduino` checks).
-- `static constexpr` for constants, never macros. Macros only for conditional
-  compilation or logging helpers.
-- Member variables `_camelCase`, methods `camelCase`, constants `CAPS_CASE`.
-- Prefer explicit over implicit; prefer deleting code over adding it.
-
-### Pull Requests
-
-- Keep PRs focused: one feature or fix per PR.
-- Update the documentation when behaviour changes — including the Doxygen
-  comment on any public method you touch, since that is the contract.
-- Add a `CHANGELOG.md` entry under `## Unreleased`.
-- Add or update a test in `test/test_basic.cpp` for anything behavioural.
-
-### What We Accept
-
-- Bug fixes, especially ones with a test that fails before and passes after.
-- Documentation corrections, particularly anything that disagrees with
-  `docs/reference/OPT4001_datasheet.pdf`.
-- Simplification that removes code without removing capability.
-- New examples that demonstrate a common integration.
-
-### What We Probably Won't Accept
-
-- Breaking API changes without prior discussion.
-- Heavy dependencies.
-- Platform-specific code in `include/` or `src/`.
-- Heap allocation, `String`, or unbounded loops in steady-state paths.
-
-## Questions?
-
-Open a GitHub Discussion or Issue.
+Review and commit the synchronized `include/OPT4001/Version.h`,
+`idf_component.yml` version, `Doxyfile` project number and `SECURITY.md`
+support row. Follow the [release checklist](docs/validation/release-checklist.md)
+before publishing.

@@ -2,15 +2,16 @@
 
 ## Supported Versions
 
+The project is preparing its first release. The table tracks the development
+line selected by `library.json`. Earlier development builds are unsupported.
+See the [changelog](CHANGELOG.md) for publication status.
+
 <!-- The supported row is generated from library.json by
      scripts/generate_version.py. Do not hand-edit it. -->
 
 | Version | Supported          |
 | ------- | ------------------ |
 | 1.2.x   | :white_check_mark: |
-| 1.1.x   | :x:                |
-| 1.0.x   | :x:                |
-| < 1.0   | :x:                |
 
 ## Reporting a Vulnerability
 

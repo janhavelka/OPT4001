@@ -1,38 +1,32 @@
-# Application Note: Advantages of Implementing a Light Sensor in TI's PicoStar Package
+# PicoStar package and board layout
 
-> **Source:** Texas Instruments SBOA598 (June 2024)  
-> **Relevance:** PicoStar-specific design details for OPT4001 driver and hardware integration.
+TI's SBOA598 (June 2024, p. 2, `AN_picostar_package.pdf`) compares several
+light-sensor packages. The OPT4001 comes in two variants. The DNP/QFN
+comparison in that application note refers to a different device.
 
----
+| OPT4001 property | PicoStar (YMN) | SOT-5X3 (DTS) |
+| --- | --- | --- |
+| Package size | 0.84 × 1.05 × 0.226 mm | 2.1 × 1.9 × 0.6 mm |
+| Pins | 4 | 8 |
+| Optical surface | Pin side | Opposite the pins |
+| 7-bit I2C address | Fixed at `0x45` | `0x44`, `0x45` or `0x46` |
+| INT | Absent | Configurable |
+| Lux per ADC code | 312.5 µlx | 437.5 µlx |
+| Nominal full scale at range 8 | 83,886 lx | 117,441 lx |
 
-## Key Takeaways
+Use the [device datasheet](https://www.ti.com/lit/ds/symlink/opt4001.pdf), SBOS993A §§6, 7.3,
+8.4 and 8.5.1.1, for electrical, optical and addressing limits. The recommended
+junction temperature range for **both** variants is −40 to +85 °C.
+An ACK or device ID at `0x45` cannot identify the package. Set
+`Config::packageVariant` to match the fitted part so lux and thresholds use
+the correct scale.
 
-- PicoStar™ is the **thinnest light sensor package in the industry** at 0.226 mm height.
-- **Bottom-facing** light-sensitive area — unique assembly requiring flex PCB (FPCB) with cutout.
-- OPT4001 PicoStar has **better resolution** (312.5 µlux) than SOT-5X3 (437.5 µlux) and older QFN packages (400 µlux).
-- No ADDR or INT pins on PicoStar — I²C address is **fixed at 0x45**, no hardware interrupt available.
+## Layout and firmware
 
-## Package Comparison (OPT4001 Variants)
-
-| Feature | DNP (QFN) | DTS (SOT-5X3) | YMN (PicoStar™) |
-|---|---|---|---|
-| Size | 2×2×0.65 mm | 2.1×1.9×0.6 mm | 0.84×1.05×0.226 mm |
-| Pin count | 6 | 8 | 4 |
-| Sensor facing | Top | Top | Bottom |
-| I²C address | — | Configurable | Fixed (0x45) |
-| INT pin | — | Yes | No |
-| Lux resolution (800 ms) | 400 µlux | 437.5 µlux | 312.5 µlux |
-| Resolution (100 ms) | 2.5 mlux | 3.5 mlux | 2.5 mlux |
-| Resolution (1.8 ms) | 160 mlux | 224 mlux | 160 mlux |
-| Full-scale saturation | 107 klux | 117 klux | 83 klux |
-| Temperature range | –40 to 105 °C | –40 to 105 °C | Package note: –40 to 125 °C; OPT4001 datasheet recommended junction range: –40 to 85 °C |
-
-## Relevance to Implementation
-
-- **Driver must handle absence of INT pin** for PicoStar variant — use CONVERSION_READY_FLAG polling instead of hardware interrupt.
-- **Fixed I²C address (0x45)** means only one PicoStar device per I²C bus. SOT-5X3 allows up to 3 unique addresses (0x44, 0x45, 0x46).
-- **Lux LSB constant differs** between variants — driver must use the correct constant based on configured package type.
-- The PicoStar package note lists a broader package temperature range, but the
-  OPT4001 datasheet recommended junction operating range remains –40 to 85 °C.
-  Use the device datasheet limit for driver/application operating assumptions.
-- The **FPCB cutout design** affects field of view and light collection — this is a hardware design concern, not a driver concern, but the driver should document recommended angular response considerations.
+- Align a board aperture with the PicoStar optical area. A thin flexible PCB
+  gives a wider field of view. A rigid PCB with a cutout can restrict light
+  collection. See SBOS993A §9.5.1, Figure 9-9.
+- Leave the PicoStar INT hook disabled. The driver uses FLAGS or a changed
+  sample counter for freshness on both packages.
+- On a shared bus, avoid any other target at the same address. This includes
+  a DTS part strapped for `0x45` alongside a PicoStar part.

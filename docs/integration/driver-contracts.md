@@ -12,18 +12,29 @@ one place. Per-method contracts live as Doxygen comments in
   configuration writes with at most one transport callback per owner poll.
 - `begin(const Config&)` validates configuration, probes `DEVICE_ID`, then
   applies cached configuration synchronously for compatibility.
-- Validation failures reset cached config/runtime to defaults.
+- Invalid input to `bind()` or `begin()` drops the old binding and resets
+  cached configuration and runtime state. An invalid setter argument leaves
+  the current configuration intact.
 - Probe or apply failures after a valid config leave the normalized config
   cached for diagnostics and later `probe()`, while the lifecycle remains
   `UNINIT`.
 - All public tracked I2C goes through the tracked wrappers. Validation and
   precondition failures do not update health.
-- Latched offline health uses `Err::OFFLINE`; active conversion or poll-job
-  contention uses `Err::BUSY`.
-- `recover()` is the manual path back from `OFFLINE` or dirty configuration.
+- While initialized, a tracked bus failure counts toward `offlineThreshold`.
+  The state is `DEGRADED` below the threshold and `OFFLINE` at the threshold.
+  A tracked success resets the consecutive count. During recovery, a successful
+  ID read counts as a transfer success. An unexpected ID then counts as a
+  separate device failure.
+- In `OFFLINE`, normal I2C calls are blocked. Raw `probe()`, manual
+  `recover()` and explicit reset paths can still access the bus.
+  `recover()` verifies the device ID and reapplies the desired configuration.
+  A failed recovery that began offline preserves the offline latch.
+- `softReset()`, `resetAndReapply()` and the staged reset job issue a
+  bus-wide general call. A successful `softReset()` leaves the driver in
+  `UNINIT`. Use a reset only if every device on the bus can tolerate it.
 - `powerDown()` is the explicit error-reporting one-write shutdown. `end()`
   intentionally retains its older best-effort raw power-down attempt and then
-  moves to `UNINIT`; use `unbind()` when the owner requires a bus-silent path.
+  moves to `UNINIT`. Use `unbind()` when the owner requires a bus-silent path.
 
 ## Transport Status
 
@@ -36,8 +47,9 @@ specific when the adapter can distinguish them:
 - `I2C_BUS`
 - `I2C_ERROR`
 
-A successful transport read with an unexpected fixed-pattern `DEVICE_ID` returns
-`DEVICE_ID_MISMATCH`.
+`probe()`, attach, `begin()` and `recover()` reject a mismatched `DEVICE_ID`
+with `DEVICE_ID_MISMATCH`. A standalone `readDeviceId()` reports the read
+status. Inspect `DeviceIdInfo::matchesExpected` to check the pattern.
 
 `INVALID_CONFIG` and `INVALID_PARAM` indicate integration or validation
 failures, including a missing adapter handle. An adapter may also refuse a
@@ -52,7 +64,7 @@ A READY health snapshot does not override an explicit configuration error.
 ## Clock And Waits
 
 When `Config::nowMs` is set, it is the authoritative clock for synchronous
-operations, `tick()` and `poll()`; the latter two ignore their timestamp argument
+operations, `tick()` and `poll()`. The latter two ignore their timestamp argument
 for timing. Without the hook, the driver uses the last timestamp supplied to
 `tick()`/`poll()`. Their first observation establishes the epoch and rebases an
 in-flight conversion's start to delay its timing gate conservatively. Cached
@@ -60,9 +72,9 @@ sample and health timestamps are not rebased: a pre-clock zero stamp means the
 event time is unknown, not that the event occurred at the first observation.
 Unsigned age calculations from those stamps are not measured event ages and
 can wrap. Supply time before synchronous work when event ages matter. Later
-synchronous calls use the last observed caller time. Feed that clock regularly when relying on
-timing gates, and pass the same clock domain to `sampleAgeMs()`; the age query
-does not update the driver's clock.
+synchronous calls use the last observed caller time. Feed that clock regularly
+when relying on timing gates. Pass the same clock domain to `sampleAgeMs()`.
+The age query does not update the driver's clock.
 
 Before any time source is available, synchronous nonblocking readiness helpers
 can still inspect hardware evidence, but cannot enforce conversion or retry
@@ -79,13 +91,14 @@ a broken-clock fail-safe, not a portable measure of elapsed time. The clock
 must meet this progress contract; a cooperative hook that blocks for a scheduler
 tick is recommended on the supported examples.
 
-Readiness retries are separated by `max(1, conversionTimeMs / 16)` and do not
-restart a conversion's lifetime. Poll read jobs have a limit of
+With a clock, a successful probe that finds no ready sample delays the next
+probe by `max(1, conversionTimeMs / 16)` ms without restarting the conversion.
+Poll read jobs have a limit of
 `4 * getOneShotBudgetMs(ONE_SHOT_FORCED_AUTO) + 1000` milliseconds from their
 first poll, including time spent awaiting owner scheduling. A lost one-shot
 completion is also abandoned after that bound when the driver services it or
-tries to start another conversion. Abandonment releases software state; it does
-not cancel a physical conversion. Every individual I2C callback remains bounded
+tries to start another conversion. Abandonment releases software state without
+cancelling a physical conversion. Each I2C callback remains bounded
 by the transport timeout, so a wait deadline can be exceeded by an in-flight
 transaction and scheduling delay.
 
@@ -94,9 +107,9 @@ transaction and scheduling delay.
 - Fresh samples require hardware evidence: `CONVERSION_READY_FLAG` or output
   counter advance. A polled SOT-5X3 INT level is only a hint to check the counter,
   never proof that a conversion completed.
-- `readBurst()` is the preferred low-level sample primitive for shared-I2C
-  integrations. It exposes newest plus FIFO history and raw exponent, mantissa,
-  ADC code, counter, CRC, and lux fields.
+- `readBurst()` synchronously returns the newest sample plus three FIFO
+  history slots. Use `startReadBurst()` and `poll()` when a shared bus
+  requires a callback budget.
 - `readSampleSlot(0)` keeps fresh-current-sample semantics.
 - `readSampleSlot(1..3)` reads FIFO shadow slots directly and does not require
   or consume a fresh-current-sample token.
@@ -121,7 +134,7 @@ than a full counter wrap when every conversion matters.
 Power-down and same-device reconfiguration preserve the last trusted counter
 even when they clear the published sample and transient readiness. A later
 conversion with a changed counter can still be read, including after an
-external trigger. [TI SBOS993A](../reference/OPT4001_datasheet.pdf#page=32),
+external trigger. [TI SBOS993A](https://www.ti.com/lit/ds/symlink/opt4001.pdf),
 §8.4.1 and §8.6.1.13, Figure 8-36, specify clearing ready on a read or a
 nonzero write to FLAGS. They leave retention across a CONFIGURATION write
 unspecified. The driver needs no additional FLAGS read in either case.
@@ -167,23 +180,27 @@ Cancellation is bus-silent. If confirmed configuration or reset writes may
 have reached hardware, cancellation marks `hardwareConfigDirty`; a cancelled
 reset that reached the general-call write also leaves lifecycle `UNINIT`.
 
-Starting a read job requires continuous mode, a pending one-shot, or already
-captured readiness, and an observed enabled hardware burst bit. Inactive
-power-down returns `MEASUREMENT_NOT_READY` without starting a job. An elapsed
-read-job deadline returns `TIMEOUT` and releases `pollBusy()`.
+Both poll read jobs require confirmed hardware burst mode. Otherwise the
+start call returns `INVALID_CONFIG`. In power-down, the driver also needs a
+pending one-shot or captured readiness. An idle start returns
+`MEASUREMENT_NOT_READY`. In continuous mode with `IntConfig::FIFO_FULL`,
+`startReadBurst()` jobs wait four conversion periods even with cached
+readiness. An elapsed read-job deadline returns `TIMEOUT` and releases
+`pollBusy()`.
 
 ## Burst Framing And Consistency
 
 The framing decision follows the observed `I2C_BURST` bit from successful
 INT-configuration writes/readbacks, including raw access, rather than merely
-the requested `Config::burstMode`. An uncertain write invalidates the burst
-assumption; synchronous reads then use individual register transactions and
-poll block jobs require readback or reapplication before they can run.
+the requested `Config::burstMode`. An uncertain INT configuration write
+or general-call reset invalidates the burst assumption. Synchronous reads
+then use individual register transactions. Poll block jobs require readback
+or reapplication before they can run.
 
-An unobserved external writer can change any device configuration. The
-application must serialize register ownership and call `readIntConfiguration()`
-or `recover()` after such changes. A reset enables burst by default but also
-resets measurement settings; use recovery to restore the intended configuration.
+The application must serialize register ownership. After external changes,
+`readIntConfiguration()` refreshes only the observed framing bit.
+Use `recover()` to restore the full desired configuration after an external
+reset or unexpected register changes.
 The driver does not add a redundant configuration read to every data transfer
 or claim to exclude an asynchronous power fault during a transfer.
 
@@ -206,20 +223,19 @@ locally or receiving an address NACK on the first write leaves a clean
 configuration clean. An address NACK still counts as a transport failure.
 On error the desired thresholds stay unchanged. Call `recover()` to reapply
 them before using `getThresholds()`, which replaces them with hardware values.
-Dirty state survives unrelated reads and bus-silent rebinding. Successful full
-configuration application through begin/attach/recovery clears it; `unbind()`
-explicitly releases the diagnostic state along with the binding.
+Successful raw writes to configuration, INT configuration or thresholds also
+mark the settings dirty. Dirty state survives register reads and bus-silent
+rebinding. A successful full configuration application during `begin()`,
+attach or recovery clears it. `unbind()` releases the diagnostic state along
+with the binding.
 
 `getSettings(SettingsSnapshot&)` is cache-only and must not perform I2C. The
 snapshot exposes `hardwareConfigDirty` and `hardwareConfigDirtyError`, matching
 the direct diagnostics `hardwareConfigDirty()` and
 `hardwareConfigDirtyError()`, so callers can see the root status that first made
-configuration uncertain. `hardwareConfigDirtyError == OK` means an intentional
-successful raw register write made the hardware/cache relationship uncertain.
-
-Raw register writes can also make cached settings dirty. Use typed setters for
-normal operation and read back configuration, INT configuration, and thresholds
-after diagnostics that intentionally change registers.
+configuration uncertain. When the dirty flag is set, an `OK` reason identifies
+a successful raw register write. A clean configuration also returns `OK` for
+the reason.
 
 ## Numeric And CRC Policy
 

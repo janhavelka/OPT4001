@@ -1,27 +1,10 @@
-# OPT4001 — High Speed, High Precision Digital Ambient Light Sensor — Implementation Manual
+# OPT4001 datasheet notes
 
-> **Source:** Texas Instruments OPT4001 Datasheet (SBOS993A, Rev. December 2022)  
-> **Relevance:** Complete register-level, timing, electrical, and algorithmic reference for implementing and reviewing the OPT4001 driver.
-
----
-
-## Key Takeaways
-
-- Two package variants: **PicoStar™ (4-pin, fixed addr 0x45)** and **SOT-5X3 (8-pin, configurable addr)**.
-- Semi-logarithmic output: **4-bit EXPONENT + 20-bit MANTISSA** = 28-bit effective dynamic range.
-- **12 conversion times** from 600 µs to 800 ms; **9 full-scale ranges** plus auto-range mode.
-- Lux calculated as: `ADC_CODES = MANTISSA << EXPONENT; lux = ADC_CODES × LSB_SIZE`.
-- 4-deep output **FIFO** with I²C burst read support for efficient multi-sample readout.
-- **CRC** on every output register for transmission error detection.
-- **28 ms I²C bus timeout** built-in — prevents bus lockup.
-- Operating modes: power-down, continuous, one-shot forced auto-range, one-shot regular.
-- INT pin (SOT-5X3 only): configurable as input (hardware trigger) or output (interrupt/SMBUS alert).
-- Device starts in **power-down mode** after reset — must be explicitly configured and started.
-- General-call reset: address 0x00, data 0x06 — resets device to power-on defaults.
-- Register 0x0B has a fixed pattern: bits [15:5] **must read/write 1024 (0x400)**.
-- Device ID register 0x11: DIDH = 0x121 (bits[11:0]), DIDL = 0x0 (bits[13:12]).
-
----
+These implementation notes follow the [TI OPT4001 datasheet](https://www.ti.com/lit/ds/symlink/opt4001.pdf),
+SBOS993A, revised December 2022. They distinguish device behaviour from
+[driver policy](../integration/driver-contracts.md). Use the original figures,
+test conditions and limits for board design. See [source caveats](#source-caveats)
+for discrepancies in the address, pin and resolution tables.
 
 ## 1. Device Overview
 
@@ -30,13 +13,13 @@
 | Sensor type | Ambient light sensor (photopic, human-eye matched) |
 | Output | Digital I²C, semi-logarithmic lux |
 | Supply voltage (VDD) | 1.6 V – 3.6 V |
-| I²C pull-up voltage | 1.6 V – 5.5 V (5V tolerant I/O) |
+| I²C pull-up voltage | 1.6 V – 5.5 V, with VDD ≤ VI2C (§7.5) |
 | Active current | 30 µA (typ, full-scale lux) |
 | Standby current | 2 µA (typ) |
 | Operating temperature | –40 °C to +85 °C |
 | Peak spectral responsivity | 550 nm |
-| IR rejection (850 nm) | 0.2% |
-| POR threshold | 0.8 V |
+| Relative IR response at 850 nm | 0.2% typical |
+| POR threshold | 0.8 V typical |
 
 ### Package Variants
 
@@ -57,6 +40,10 @@
 ---
 
 ## 2. Electrical Specifications
+
+See SBOS993A §§7.1–7.5. Absolute maximum ratings are stress limits.
+Operate within the recommended conditions and respect the voltage limits
+of every device on the bus.
 
 ### Absolute Maximum Ratings
 
@@ -94,7 +81,7 @@
 | ΨJT (junction-to-top char.) | 0.8 | 1.2 | °C/W |
 | ΨJB (junction-to-board char.) | 35.3 | 22.0 | °C/W |
 
-### Power Consumption
+### Typical supply current
 
 | Mode | Condition | Current |
 |---|---|---|
@@ -103,19 +90,17 @@
 | Standby | Dark | 1.6 µA |
 | Standby | Full-scale lux | 2 µA |
 
-### Digital I/O Levels
+### Digital I/O levels
 
-| Parameter | Min | Max | Unit |
-|---|---|---|---|
-| VIL (SDA, SCL, ADDR) | 0 | 0.3 × VDD | V |
-| VIH (SDA, SCL, ADDR) | 0.7 × VDD | 5.5 | V |
-| VOL (SDA, INT) @ IOL=3mA | — | 0.32 | V |
-| IIL (low-level input current, SDA/SCL/ADDR) | 0.01 | 0.25 | µA |
-| IZH (high-Z leakage, SDA/INT) | 0.01 | 0.25 | µA |
-| I/O pin capacitance | — | 3 | pF |
-| Trigger-to-sample start (Tss) | — | 0.5 | ms |
-
-**Note:** Specified leakage current maxima (IIL, IZH) are dominated by test equipment limitations; typical values are much smaller.
+| Parameter | Min | Typical | Max | Unit |
+| --- | --- | --- | --- | --- |
+| VIL (SDA, SCL, ADDR) | 0 | — | 0.3 × VDD | V |
+| VIH (SDA, SCL, ADDR) | 0.7 × VDD | — | 5.5 | V |
+| VOL (SDA, INT) at 3 mA | — | — | 0.32 | V |
+| IIL (SDA, SCL, ADDR) | — | 0.01 | 0.25 | µA |
+| IZH (SDA, INT) | — | 0.01 | 0.25 | µA |
+| I/O pin capacitance | — | 3 | — | pF |
+| Trigger to sample start from low-power shutdown (Tss) | — | 0.5 | — | ms |
 
 ### Key Optical Performance
 
@@ -124,7 +109,7 @@
 | PSRR | 0.1 %/V |
 | Light source variation (incandescent/halogen/fluorescent) | 4% |
 | Relative accuracy between gain ranges | 0.4% |
-| Dark measurement | 0–10 mlux |
+| Dark measurement | 0 mlux typical, 10 mlux maximum |
 | Linearity (>328/459 lux, 100 ms) | 2% |
 | Linearity (<328/459 lux, 100 ms) | 5% |
 
@@ -164,8 +149,8 @@ area* faces the opposite side — that is what "bottom-facing sensor" refers to.
 ### Bus Configuration
 
 - Modes: Standard (100 kHz), Fast (400 kHz), High-Speed (2.6 MHz)
-- Pull-ups: 10 kΩ typical to VIO (1.6–5.5 V)
-- Bus timeout: **28 ms** (if SCL held low, bus state machine resets)
+- Size pull-ups for the bus loading and speed. Keep VDD ≤ VI2C ≤ 5.5 V (§7.5).
+- Holding SCL low for 28 ms resets the sensor's bus state machine (§8.5.1). The controller still needs its own timeout.
 - All registers: 16-bit, MSB-first
 - Open-drain outputs (SDA, INT)
 
@@ -182,7 +167,9 @@ area* faces the opposite side — that is what "bottom-facing sensor" refers to.
 | SDA | 1000110 | 0x46 |
 | SCL | 1000101 | 0x45 |
 
-**Note:** ADDR=SCL produces the same address (0x45) as ADDR=VDD, so only **3 unique addresses** (0x44, 0x45, 0x46) are available on the SOT-5X3 variant.
+SBOS993A §8.5.1.1 lists SCL and VDD identically despite mentioning four
+addresses. The driver accepts the three distinct values shown. Confirm SCL
+strapping on the fixture before relying on it.
 
 **Note:** ADDR pin state is sampled on every bus communication. It must be stable before I²C activity begins.
 
@@ -214,8 +201,11 @@ When I2C_BURST (register 0x0B, bit 0) is set to 1 (default), the register pointe
 [S] [addr<<1|1] [ACK] [reg00_MSB] [ACK] [reg00_LSB] [ACK]
                       [reg01_MSB] [ACK] [reg01_LSB] [ACK]
                       ...
-                      [reg07_MSB] [NACK] [reg07_LSB] [P]
+                      [reg07_MSB] [ACK] [reg07_LSB] [NACK] [P]
 ```
+
+The controller NACKs the last byte. STOP restores the pointer to the
+original register address (SBOS993A Figure 8-7 and §8.5.2.2).
 
 ### High-Speed I²C Mode
 
@@ -224,13 +214,6 @@ When I2C_BURST (register 0x0B, bit 0) is set to 1 (default), the register pointe
 - After HS code + repeated START, F/S protocol is used but at HS clock speeds (up to 2.6 MHz)
 - HS mode exits on next STOP condition — device reverts to F/S mode
 - SDA/SCL have integrated spike suppression and Schmitt triggers
-
-### General-Call Reset
-
-- Address: **0x00**, Data: **0x06**
-- Resets device to power-on defaults
-- All registers revert to reset values
-- Device enters power-down mode
 
 ### SMBus Alert Response
 
@@ -303,7 +286,8 @@ Same layout as registers 0x00/0x01, containing the previous 3 measurements:
 | 15:12 | THRESHOLD_H_EXPONENT | R/W | 0xB | High threshold exponent |
 | 11:0 | THRESHOLD_H_RESULT | R/W | 0xFFF | High threshold result (12-bit) |
 
-Default high threshold = maximum possible value (alerts effectively disabled at reset).
+The reset value `0xBFFF` exceeds every valid sample. The largest encodable
+threshold is `0xFFFF` (SBOS993A Figure 8-30).
 
 ### Register 0x0A — CONFIGURATION
 
@@ -357,7 +341,8 @@ Default high threshold = maximum possible value (alerts effectively disabled at 
 | 13:12 | DIDL | R | 0x0 | Device ID low bits |
 | 11:0 | DIDH | R | 0x121 | Device ID high bits |
 
-**Device ID verification:** Read register 0x11, mask and check DIDH[11:0] = **0x121**.
+Check the full word against `0x0121`, including DIDL and the reserved bits
+(SBOS993A Figure 8-38).
 
 ---
 
@@ -372,7 +357,7 @@ Default high threshold = maximum possible value (alerts effectively disabled at 
 
 ### 6.2 Continuous Mode (OPERATING_MODE = 3)
 
-- Conversions repeat continuously at configured CONVERSION_TIME interval
+- Conversions repeat at the nominal conversion interval. Auto-range restarts can extend it.
 - Output register + FIFO updated after each conversion
 - INT pin (SOT-5X3) asserted per INT_CFG setting
 - Active circuits kept on continuously — no Tss delay between measurements
@@ -399,7 +384,7 @@ Default high threshold = maximum possible value (alerts effectively disabled at 
 **Register trigger:**
 - Write OPERATING_MODE = 1 or 2 to register 0x0A
 - Device resets the field to 0 after conversion completes
-- INT pin (output mode) indicates conversion completion
+- With INT configured for conversion-ready output, each conversion generates a short pulse.
 
 **Hardware trigger (SOT-5X3 only):**
 - Set INT_DIR = 0 (input mode)
@@ -408,14 +393,16 @@ Default high threshold = maximum possible value (alerts effectively disabled at 
 
 ### One-Shot Timing Budget
 
-Total time per measurement:
-```
-T_total = Tss + T_autorange + T_conversion
-```
-Where:
-- Tss = 0.5 ms (standby recovery, eliminated if QWAKE=1)
-- T_autorange = ~500 µs (forced mode only, MODE=1)
-- T_conversion = per CONVERSION_TIME setting
+The driver uses the following nominal delay before polling a one-shot.
+
+- Start with the configured conversion time.
+- Add 500 µs for typical standby recovery unless QWAKE is enabled.
+- Add another 500 µs for forced auto-range.
+
+`getOneShotBudgetMs()` rounds the total up once. Include bus time,
+scheduling and range changes when choosing a deadline. An overlapping
+trigger can be ignored (SBOS993A §§7.5, 8.4.1 and 8.4.3). Check readiness
+before consuming the result.
 
 ### Quick Wake-Up (QWAKE)
 
@@ -503,18 +490,18 @@ Higher conversion time → more effective bits → better resolution at low ligh
    lux = ADC_CODES × 437.5e-6    // SOT-5X3
    ```
 
-### Integer-Only Lux Calculation (Recommended)
+### Integer lux calculation
 
-To avoid floating-point:
-```c
-// Result in micro-lux for PicoStar
-uint64_t micro_lux = (uint64_t)adc_codes * 3125ULL / 10ULL;
+The driver rounds to the nearest micro-lux first, then rounds that value
+to milli-lux. Use 64-bit multiplication. For a valid PicoStar sample,
 
-// Or in milli-lux:
-uint32_t milli_lux = (uint32_t)((uint64_t)adc_codes * 3125ULL / 10000ULL);
+```cpp
+const uint64_t microLux = (uint64_t(adcCodes) * 3125ULL + 5ULL) / 10ULL;
+const uint32_t milliLux = uint32_t((microLux + 500ULL) / 1000ULL);
 ```
 
-For SOT-5X3, substitute 4375 for 3125.
+Use 4375 for SOT-5X3. Check the returned status before using the number.
+An unsupported exponent gives `CRC_ERROR` and zero for either integer result.
 
 ---
 
@@ -539,16 +526,16 @@ X[3] = XOR(R[3], R[11], R[19])
 ```
 
 **Verification:** compute `X[3:0]` from the received EXPONENT, MANTISSA and COUNTER
-and compare it with the received CRC nibble. Equal means no detected transmission
-error; unequal means a transmission error occurred. This is exactly what
-`OPT4001::_computeCrcNibble()` implements.
+and compare it with the received CRC nibble. A mismatch flags an inconsistent
+frame, which can include a torn read. Matching nibbles cannot rule out every
+error. The driver checks the exponent separately.
 
 ### Sample Counter
 
 - 4-bit counter (0–15) in COUNTER field
 - Increments on every successful measurement
 - Wraps from 15 → 0
-- Use to detect stale data or missed samples
+- A change indicates progress. Missing a multiple of 16 conversions gives the same counter.
 
 ---
 
@@ -562,11 +549,12 @@ Registers 0x08 (low) and 0x09 (high) each have:
 
 ### Threshold Comparison
 
-The threshold is compared against linearized ADC_CODES:
+The threshold is compared against linearized ADC codes (SBOS993A §8.4.5,
+equations 7–10). Widen the 12-bit result before shifting by up to 23 bits.
 
 ```
-ADC_CODES_TH = THRESHOLD_RESULT << (8 + THRESHOLD_EXPONENT)
-ADC_CODES_TL = THRESHOLD_L_RESULT << (8 + THRESHOLD_L_EXPONENT)
+ADC_CODES_TH = uint64_t(THRESHOLD_H_RESULT) << (8 + THRESHOLD_H_EXPONENT)
+ADC_CODES_TL = uint64_t(THRESHOLD_L_RESULT) << (8 + THRESHOLD_L_EXPONENT)
 ```
 
 Fault conditions:
@@ -586,17 +574,19 @@ FAULT_COUNT in register 0x0A[1:0] sets how many consecutive faults are needed be
 
 ### Setting a Lux Threshold
 
-To set a threshold for a specific lux level:
-```
-ADC_CODES = lux / LSB_SIZE                        // LSB_SIZE = 312.5e-6 or 437.5e-6
-// Find EXPONENT such that RESULT fits in 12 bits:
-EXPONENT = max(0, ceil(log2(ADC_CODES)) - 20)     // simplification
-RESULT = ADC_CODES >> (8 + EXPONENT)               // 12-bit threshold value
-```
+Use `luxToThreshold()` for a finite nonnegative value in range. It tests
+all 16 exponents, rounds to the closest representable 12-bit result and
+keeps the smallest absolute error. Zero is valid. For the reverse conversion,
+use `thresholdToAdcCodes(threshold, uint64_t&)` to retain the full value.
+The 32-bit overload saturates at `UINT32_MAX`.
 
 ---
 
-## 12. Interrupt Modes (SOT-5X3 Only)
+## 12. Threshold flags and interrupts
+
+Both packages report FLAG_H and FLAG_L. Only SOT-5X3 has an INT pin.
+The following pin states assume INT_DIR = 1 and INT_CFG = 0. The flags
+still operate when INT_CFG selects pulse output (SBOS993A Tables 8-1 and 8-2).
 
 ### Latched Window Mode (LATCH = 1, default)
 
@@ -606,10 +596,9 @@ RESULT = ADC_CODES >> (8 + EXPONENT)               // 12-bit threshold value
 
 ### Transparent Hysteresis Mode (LATCH = 0)
 
-- INT reflects current measurement vs thresholds in real-time
 - If measurement > high threshold: INT active, FLAG_H = 1, FLAG_L = 0
 - If measurement < low threshold: INT inactive, FLAG_H = 0, FLAG_L = 1
-- If measurement between thresholds: previous INT state maintained (hysteresis)
+- Between thresholds, both flags and the INT output retain their previous states.
 - Flags update after each conversion — no latching
 - FAULT_COUNT applies
 
@@ -648,7 +637,7 @@ RESULT = ADC_CODES >> (8 + EXPONENT)               // 12-bit threshold value
 
 After each new conversion:
 - FIFO 2 ← FIFO 1
-- FIFO 1 ← FIFO 0  
+- FIFO 1 ← FIFO 0
 - FIFO 0 ← previous output
 - Output ← new measurement
 
@@ -662,41 +651,33 @@ With I2C_BURST = 1 (default):
 
 ### FIFO Interrupt
 
-Set INT_CFG = 3 to get an interrupt every 4 conversions (FIFO full). This reduces interrupt frequency by 4× while preserving all data.
+With INT_CFG = 3, SOT-5X3 pulses INT every four conversions. The next
+conversion overwrites the oldest slot even if the host has not read it.
+Check counters when reconstructing history (SBOS993A §8.3.4 and Table 8-2).
 
 ---
 
 ## 14. Device Identification
 
-### Reading Device ID
-
-Read register 0x11:
-- DIDH (bits [11:0]) = **0x121** — verify this for device presence
-- DIDL (bits [13:12]) = **0x0**
-
-### Probe Sequence
-
-```
-1. Read register 0x11
-2. Extract DIDH = reg & 0x0FFF
-3. Verify DIDH == 0x121
-```
+After binding, `probe()` reads register `0x11` without changing health.
+A successful transfer with any value other than `0x0121` returns
+`DEVICE_ID_MISMATCH`. Check the status before inspecting `detail`.
+This register does not distinguish the two packages.
 
 ---
 
 ## 15. Reset
 
-### General-Call Reset
+### General-call reset
 
-- Send to I²C address **0x00** (general call):
-  - Data: **0x06**
-- All registers reset to power-on defaults
-- Device enters power-down mode
-- No device-specific acknowledgment
+Writing byte `0x06` to address `0x00` resets the sensor to its power-on
+defaults, including power-down mode. All responsive targets share the ACK.
+It cannot identify which device acknowledged. Confirm that the entire bus
+can tolerate this command first (SBOS993A §8.5.2.3).
 
 ### Power-On Reset (POR)
 
-- Triggered when VDD crosses **0.8 V** threshold
+- The POR threshold is typically 0.8 V. Wait for a stable 1.6–3.6 V supply before use (§§7.3, 7.5).
 - All registers reset to defaults
 - Device enters power-down mode
 
@@ -746,88 +727,37 @@ Full-scale lux per EXPONENT: 459 | 918 | 1835 | 3670 | 7340 | 14680 | 29360 | 58
 
 All resolution values are in **lux**. Suffix: µ = micro-lux, m = milli-lux, plain number = lux. LSBs below effective resolution are zero-padded.
 
-> **Vendor typo corrected:** TI Table 8-6 prints `47.344` on the EXP 6 diagonal.
-> The value consistent with `437.5 µlux × 2^(20 − effective bits) × 2^EXP` — and with
-> the neighbouring `28.672` / `114.688` entries — is `57.344`, which is what this
-> table and `OPT4001::getRangeResolutionLux()` use.
+## 17. Driver sequencing
 
----
+1. After the supply stabilizes, call `begin()` or complete `bind()`,
+   `startAttach()` and `poll()`. Check the result of each step.
+2. Select continuous mode or call `startConversion()` from power-down for
+   a one-shot. Service conversions with a progressing clock.
+3. Check FLAGS until a trusted counter exists. Subsequent driver probes use
+   the counter to preserve threshold flags. A sampled INT level may prompt a
+   check, but can miss a pulse. A retained ready flag cannot establish that
+   an unchanged valid counter is fresh.
+4. Read the result and check status and CRC. For history, read all four slots
+   before another conversion can displace the oldest one.
 
-## 17. Driver State Machine Guidance
+Reading FLAGS clears latched status. A nonzero write also clears conversion
+ready (SBOS993A Figure 8-36). Retention across a CONFIGURATION write is
+unspecified. See the [freshness contract](../integration/driver-contracts.md#freshness-and-samples).
 
-### Power-Up Sequence
+## 18. Implementation notes
 
-1. Wait for VDD to stabilize above 0.8 V (POR)
-2. Read Device ID register (0x11) — verify DIDH = 0x121
-3. Configure register 0x0B (preserve fixed pattern: bits[15:5] = 0x400)
-4. Configure register 0x0A (range, conversion time, operating mode)
-5. Optionally set thresholds (0x08, 0x09)
-6. Write OPERATING_MODE to start measurements
+### Source caveats
 
-### Continuous Mode Lifecycle
-
-```
-POWER_DOWN → write OPERATING_MODE=3 → CONTINUOUS
-  ↓ (per conversion time)
-  poll CONVERSION_READY_FLAG (reg 0x0C bit 2)
-  OR wait for INT pin
-  ↓ (ready)
-  read registers 0x00-0x01 → compute lux
-  ↓ (stop)
-  write OPERATING_MODE=0 → POWER_DOWN
-```
-
-### One-Shot Mode Lifecycle
-
-```
-POWER_DOWN → write OPERATING_MODE=1 or 2 → CONVERTING
-  ↓ (wait Tss + conversion time)
-  poll CONVERSION_READY_FLAG or INT
-  ↓ (ready)
-  read registers 0x00-0x01 → compute lux
-  → device auto-returns to POWER_DOWN (MODE resets to 0)
-```
-
-### Register Read/Write Safety
-
-- Register 0x0B: always preserve bits[15:5] = 0x400 (1024). Read-modify-write recommended.
-- Register 0x0C: writing non-zero to 0x0C clears CONVERSION_READY_FLAG. Reading 0x0C clears latched flags.
-- Register 0x0A bit 14: must always be 0.
-
-### CONVERSION_READY_FLAG Behavior
-
-- Set to 1 when conversion completes
-- Cleared when register 0x0C is read or written with non-zero value
-- Can be used as polled alternative to INT pin
-- In continuous mode: flag is set after each conversion
-
----
-
-## 18. Implementation Notes
-
-### Source Caveats Preserved From Extracted Notes
-
-- The SOT-5X3 `ADDR=SCL` row in the checked-in datasheet PDF prints
-  `1000101b` (`0x45`), duplicating the `ADDR=VDD` row. Treat `0x44`, `0x45`,
-  and `0x46` as the supported selectable SOT-5X3 addresses until hardware
-  evidence proves otherwise.
-- The checked-in OPT4001 PDFs do not document an SMBus PEC byte or PEC enable
-  register.
-- The result-register CRC is documented only as four XOR generator equations
-  (Figure 8-14). The datasheet names no standard CRC polynomial.
-- PicoStar/YMN has no INT pin in the datasheet pin table. INT behavior is
-  SOT-5X3/DTS-only for this driver.
-- SBOS993A Figure 6-2 is captioned "DTS Package, 6-Pin USON" while its own
-  Table 6-2 lists 8 pins. The 8-pin table is the correct one and is what this
-  summary reproduces.
-
-### 32-bit Data Types Required
-
-The lux calculation involves:
-- MANTISSA: up to 20 bits
-- ADC_CODES: MANTISSA << EXPONENT → up to 28 bits
-- **Must use uint32_t** (or larger) for ADC_CODES  
-- Explicit cast before left-shift to prevent overflow
+- The SCL strap duplicates VDD in §8.5.1.1. See [I²C addresses](#i²c-addresses).
+- Figure 6-2's caption says six pins. The DTS drawing and Table 6-2 show eight.
+- The resolution tables above use `LSB × 2^(20 − effective bits + exponent)`.
+  In TI Table 8-5 the 1.8 ms, exponent 8 cell reads 40.98 lx. The formula
+  gives 40.96 lx. For nominal PicoStar range 2, the driver uses 1,311 lx
+  from Table 8-3, where Table 8-5 lists 1,310 lx.
+- Table 8-6 prints 47.344 lx for 600 µs at exponent 6, 1 ms at exponent 7
+  and 1.8 ms at exponent 8. All three calculate to 57.344 lx.
+- Figure 8-14 specifies the four CRC parity equations. The datasheet does
+  not describe an SMBus PEC byte or PEC enable register.
 
 ### Register 0x0B Fixed Pattern
 
@@ -839,7 +769,7 @@ uint16_t reg0b = 0x8000 | (int_dir << 4) | (int_cfg << 2) | (0 << 1) | i2c_burst
 ```
 
 That is consistent with the reset value `0x8011` (`0x8011 & 0xFFE0 == 0x8000`).
-Either write the full image as above, or read-modify-write only bits [4:0].
+Keep bit 1 zero and use a valid INT_CFG value when updating bits [4:0].
 
 ### Overload Detection
 
@@ -862,9 +792,9 @@ When placing OPT4001 behind a dark window/cover glass:
 ### PicoStar™ Assembly Notes
 
 - Sensor area faces **downward** (bottom of package)
-- Must mount on **flex PCB (FPCB)** with cutout for light collection
+- A thin flexible PCB with an aperture improves light collection. A rigid PCB with a cutout can narrow the field of view (§9.5.1).
 - Cutout shapes: rectangular, plus-shaped, or circular
-- FPCB + device height ≈ 0.426 mm
-- Solder paste: type 4 or higher, no-clean, lead-free
+- A 0.2 mm FPCB plus the package gives a nominal 0.426 mm stack before solder.
+- See SBOS993A §9.5.2.2 for assembly guidance, including type 4 or finer no-clean, lead-free paste.
 - Pick-and-place nozzle: > 0.6 mm
 - Reflow ramp rate: 1–1.2 °C/s (slow, to prevent solder splattering onto sensor)
