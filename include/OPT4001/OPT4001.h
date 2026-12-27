@@ -284,9 +284,9 @@ public:
   Status readDeviceId(uint16_t& value);
   Status readDeviceId(DeviceIdInfo& out);
   Status getSettings(SettingsSnapshot& out) const;
-  /// True when a multi-register config operation may have partially changed
-  /// hardware before failing. The flag persists across ordinary reads and
-  /// clears only after a successful full config re-apply.
+  /// True when hardware may differ from the desired configuration, including
+  /// uncertain delivery of a changed first threshold or a raw register write.
+  /// Persists across reads and bind(). Full reapplication or unbind() clears it.
   bool hardwareConfigDirty() const { return _hardwareConfigDirty; }
   /// First status that marked `hardwareConfigDirty()`; `OK` means an intentional
   /// successful raw register write made the cache relationship uncertain.
@@ -367,6 +367,9 @@ public:
   /// partially applied, the cache/hardware relationship is marked dirty.
   Status cancelPollJob();
   /// Status-returning fresh-readiness check.
+  /// Synchronous fresh reads check initialization, the offline latch and
+  /// poll ownership before consulting cached evidence or waiting. Rejection
+  /// returns NOT_INITIALIZED, OFFLINE or BUSY respectively and leaves ready false.
   /// Before a valid counter baseline exists, this reads clear-on-read FLAGS
   /// after the conversion gate, consuming latched threshold flags. Thereafter
   /// counter probes preserve FLAGS. Polled INT is a hint for a counter probe,
@@ -546,8 +549,8 @@ public:
 
   /// Write raw threshold registers after field-range validation. This low-level
   /// setter does not enforce `low <= high`; interrupt convenience helpers do.
-  /// If the low write succeeds and the high write fails, hardware dirty state is
-  /// marked because cache and hardware may diverge.
+  /// Uncertain delivery of a changed low value or failure after the low write
+  /// marks hardware dirty. On failure the desired thresholds stay unchanged.
   Status setThresholds(const Threshold& low, const Threshold& high);
   /// Read threshold registers from hardware and refresh the cached thresholds.
   Status getThresholds(Threshold& low, Threshold& high);
@@ -695,6 +698,7 @@ private:
                           uint8_t* rxBuf, size_t rxLen);
   Status _i2cWriteRawAddr(uint8_t addr, const uint8_t* buf, size_t len);
   Status _i2cWriteRaw(const uint8_t* buf, size_t len);
+  Status _checkTrackedAccess() const;
   Status _i2cWriteReadTracked(const uint8_t* txBuf, size_t txLen,
                               uint8_t* rxBuf, size_t rxLen);
   Status _i2cWriteTrackedAddr(uint8_t addr, const uint8_t* buf, size_t len);
@@ -714,7 +718,9 @@ private:
   void _reassertOfflineLatch();
 
   // === Internal Helpers ===
+  Status _writeThresholds(Threshold low, Threshold high);
   Status _applyConfig();
+  Status _applyConfig(const Threshold& low, const Threshold& high);
   Status _pollReadJob(uint32_t nowMs, uint8_t& remainingInstructions);
   Status _pollConfigJob(uint32_t nowMs, uint8_t& remainingInstructions);
   Status _pollResetAndReapplyJob(uint32_t nowMs, uint8_t& remainingInstructions);

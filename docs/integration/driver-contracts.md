@@ -132,8 +132,12 @@ Sole-owner integrations should keep the default budget of one callback per
 owner poll. Larger budgets are bounded diagnostic batching and intentionally
 allow multiple callbacks in one `poll()` call.
 
-While a poll job is active, `tick()` does not perform readiness I2C and normal
-tracked I2C helpers return `BUSY` for non-poll callers.
+While a poll job is active, `tick()` skips readiness I2C. Synchronous fresh
+reads check initialization, the offline latch and poll ownership in that
+order before consulting readiness or waiting. An unfinished attach returns
+`NOT_INITIALIZED`, an offline driver returns `OFFLINE` even during a reset
+job, and an online driver with an active job returns `BUSY`. A blocking read
+can still wait for an existing one-shot when no poll job owns it.
 
 Cancellation is bus-silent. If confirmed configuration or reset writes may
 have reached hardware, cancellation marks `hardwareConfigDirty`; a cancelled
@@ -171,6 +175,13 @@ slot's `crcValid` when a CRC warning is returned.
 
 Multi-register configuration writes can partially reach hardware. The driver
 tracks dirty hardware/cache state when a failure occurs after a partial write.
+This includes uncertain delivery of a changed first low threshold on either
+threshold-setting path. A timeout, bus fault, generic I2C error or data NACK
+can leave the sensor changed. Replaying the same low value, refusing a write
+locally or receiving an address NACK on the first write leaves a clean
+configuration clean. An address NACK still counts as a transport failure.
+On error the desired thresholds stay unchanged. Call `recover()` to reapply
+them before using `getThresholds()`, which replaces them with hardware values.
 Dirty state survives unrelated reads and bus-silent rebinding. Successful full
 configuration application through begin/attach/recovery clears it; `unbind()`
 explicitly releases the diagnostic state along with the binding.

@@ -802,10 +802,6 @@ Status OPT4001::conversionReady(bool& ready) {
   if (!_initialized) {
     return Status::Error(Err::NOT_INITIALIZED, "Driver not initialized");
   }
-  if (_driverState == DriverState::OFFLINE) {
-    return offlineStatus();
-  }
-
   return _refreshReadinessEvidence(ready);
 }
 
@@ -1043,10 +1039,15 @@ Status OPT4001::readFreshBlocking(Sample& out, Mode mode, uint32_t timeoutMs) {
   if (_config.nowMs == nullptr) {
     return Status::Error(Err::INVALID_CONFIG, "Blocking reads require Config::nowMs");
   }
+  if (_config.mode != Mode::CONTINUOUS && !isOneShotMode(mode)) {
+    return Status::Error(Err::INVALID_PARAM, "Mode must be a one-shot mode");
+  }
+  const Status access = _checkTrackedAccess();
+  if (!access.ok()) {
+    return access;
+  }
   if (_config.mode != Mode::CONTINUOUS) {
-    if (!isOneShotMode(mode)) {
-      return Status::Error(Err::INVALID_PARAM, "Mode must be a one-shot mode");
-    }
+    // A one-shot already in progress can be awaited by this caller.
     const Status st = startConversion(mode);
     if (st.code != Err::IN_PROGRESS && st.code != Err::BUSY) {
       return st;
@@ -1401,21 +1402,7 @@ Status OPT4001::setThresholds(const Threshold& low, const Threshold& high) {
     return Status::Error(Err::INVALID_PARAM, "Invalid threshold");
   }
 
-  const Config oldConfig = _config;
-  _config.lowThreshold = low;
-  _config.highThreshold = high;
-
-  Status st = _writeRegister16Tracked(cmd::REG_THRESHOLD_L, _packThreshold(low));
-  if (!st.ok()) {
-    _config = oldConfig;
-    return st;
-  }
-  st = _writeRegister16Tracked(cmd::REG_THRESHOLD_H, _packThreshold(high));
-  if (!st.ok()) {
-    _markHardwareConfigDirty(st);
-    _config = oldConfig;
-  }
-  return st;
+  return _writeThresholds(low, high);
 }
 
 Status OPT4001::getThresholds(Threshold& low, Threshold& high) {
@@ -1547,11 +1534,9 @@ Status OPT4001::enableThresholdInterrupt(const Threshold& low, const Threshold& 
   }
 
   const Config oldConfig = _config;
-  _config.lowThreshold = low;
-  _config.highThreshold = high;
   _config.intDirection = IntDirection::PIN_OUTPUT;
   _config.intConfig = IntConfig::THRESHOLD;
-  st = _applyConfig();
+  st = _applyConfig(low, high);
   if (!st.ok()) {
     _config = oldConfig;
   }
@@ -1910,6 +1895,11 @@ Status OPT4001::_pollConversionReadyFlag(bool& ready) {
 }
 
 Status OPT4001::_refreshReadinessEvidence(bool& ready) {
+  const Status access = _checkTrackedAccess();
+  if (!access.ok()) {
+    ready = false;
+    return access;
+  }
   ready = _conversionReady || _sampleAvailable;
   if (ready) {
     return Status::Ok();
@@ -2296,13 +2286,21 @@ Status OPT4001::_i2cWriteRaw(const uint8_t* buf, size_t len) {
   return _i2cWriteRawAddr(_config.i2cAddress, buf, len);
 }
 
-Status OPT4001::_i2cWriteReadTracked(const uint8_t* txBuf, size_t txLen,
-                                     uint8_t* rxBuf, size_t rxLen) {
+Status OPT4001::_checkTrackedAccess() const {
   if (_initialized && _driverState == DriverState::OFFLINE && !_allowOfflineI2c) {
     return offlineStatus();
   }
   if (_pollJob != PollJob::NONE && !_pollExecuting) {
     return Status::Error(Err::BUSY, "Poll job already active");
+  }
+  return Status::Ok();
+}
+
+Status OPT4001::_i2cWriteReadTracked(const uint8_t* txBuf, size_t txLen,
+                                     uint8_t* rxBuf, size_t rxLen) {
+  const Status access = _checkTrackedAccess();
+  if (!access.ok()) {
+    return access;
   }
   Status st = _i2cWriteReadRaw(txBuf, txLen, rxBuf, rxLen);
   if (st.code == Err::INVALID_CONFIG || st.code == Err::INVALID_PARAM) {
@@ -2312,11 +2310,9 @@ Status OPT4001::_i2cWriteReadTracked(const uint8_t* txBuf, size_t txLen,
 }
 
 Status OPT4001::_i2cWriteTracked(const uint8_t* buf, size_t len) {
-  if (_initialized && _driverState == DriverState::OFFLINE && !_allowOfflineI2c) {
-    return offlineStatus();
-  }
-  if (_pollJob != PollJob::NONE && !_pollExecuting) {
-    return Status::Error(Err::BUSY, "Poll job already active");
+  const Status access = _checkTrackedAccess();
+  if (!access.ok()) {
+    return access;
   }
   Status st = _i2cWriteRaw(buf, len);
   if (st.code == Err::INVALID_CONFIG || st.code == Err::INVALID_PARAM) {
@@ -2326,11 +2322,9 @@ Status OPT4001::_i2cWriteTracked(const uint8_t* buf, size_t len) {
 }
 
 Status OPT4001::_i2cWriteTrackedAddr(uint8_t addr, const uint8_t* buf, size_t len) {
-  if (_initialized && _driverState == DriverState::OFFLINE && !_allowOfflineI2c) {
-    return offlineStatus();
-  }
-  if (_pollJob != PollJob::NONE && !_pollExecuting) {
-    return Status::Error(Err::BUSY, "Poll job already active");
+  const Status access = _checkTrackedAccess();
+  if (!access.ok()) {
+    return access;
   }
   Status st = _i2cWriteRawAddr(addr, buf, len);
   if (addr == cmd::GENERAL_CALL_ADDRESS) {
@@ -2520,37 +2514,47 @@ void OPT4001::_reassertOfflineLatch() {
 // Internal
 // ============================================================================
 
-Status OPT4001::_applyConfig() {
-  uint8_t writesApplied = 0;
-  Status st = _writeRegister16Tracked(cmd::REG_THRESHOLD_L, _packThreshold(_config.lowThreshold));
+Status OPT4001::_writeThresholds(Threshold low, Threshold high) {
+  const uint16_t lowRaw = _packThreshold(low);
+  Status st = _writeRegister16Tracked(cmd::REG_THRESHOLD_L, lowRaw);
   if (!st.ok()) {
-    return st;
-  }
-  ++writesApplied;
-  st = _writeRegister16Tracked(cmd::REG_THRESHOLD_H, _packThreshold(_config.highThreshold));
-  if (!st.ok()) {
-    if (writesApplied > 0U) {
+    // An address NACK or local refusal cannot have delivered the new value.
+    const bool uncertain = st.code == Err::I2C_ERROR || st.code == Err::I2C_TIMEOUT ||
+                           st.code == Err::I2C_BUS || st.code == Err::I2C_NACK_DATA;
+    if (uncertain && lowRaw != _packThreshold(_config.lowThreshold)) {
       _markHardwareConfigDirty(st);
     }
     return st;
   }
-  ++writesApplied;
+  st = _writeRegister16Tracked(cmd::REG_THRESHOLD_H, _packThreshold(high));
+  if (!st.ok()) {
+    _markHardwareConfigDirty(st);
+    return st;
+  }
+  _config.lowThreshold = low;
+  _config.highThreshold = high;
+  return Status::Ok();
+}
+
+Status OPT4001::_applyConfig() {
+  return _applyConfig(_config.lowThreshold, _config.highThreshold);
+}
+
+Status OPT4001::_applyConfig(const Threshold& low, const Threshold& high) {
+  Status st = _writeThresholds(low, high);
+  if (!st.ok()) {
+    return st;
+  }
   st = _writeRegister16Tracked(cmd::REG_INT_CONFIGURATION, _buildIntConfigurationRegister());
   if (!st.ok()) {
-    if (writesApplied > 0U) {
-      _markHardwareConfigDirty(st);
-    }
+    _markHardwareConfigDirty(st);
     return st;
   }
-  ++writesApplied;
   st = _writeRegister16Tracked(cmd::REG_CONFIGURATION, _buildConfigurationRegister(_config.mode));
   if (!st.ok()) {
-    if (writesApplied > 0U) {
-      _markHardwareConfigDirty(st);
-    }
+    _markHardwareConfigDirty(st);
     return st;
   }
-  ++writesApplied;
 
   _finishApplyConfig(_nowMs());
   return Status::Ok();

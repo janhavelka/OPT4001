@@ -175,6 +175,10 @@ represent published releases.
 
 ### Fixed
 
+- Synchronous fresh reads report offline or poll ownership errors before
+  checking readiness, including cached evidence and short blocking waits.
+- Threshold setters retain the desired configuration and report the first
+  dirty cause when a changed low threshold may have reached the device.
 - Failed Arduino and ESP-IDF profile changes restore the previous initialized,
   bound-only, or unbound driver state using a saved configuration value. Failed
   ESP-IDF transport rollback releases the binding instead of retaining an

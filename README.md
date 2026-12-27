@@ -228,7 +228,8 @@ missed:
   which is bus-wide.** Use them only when the bus topology allows it.
 - **Raw register writes can desynchronise the cached configuration.** Check
   `hardwareConfigDirty()` / `hardwareConfigDirtyError()` and re-apply with
-  `recover()`.
+  `recover()`. Also check these diagnostics when a threshold update fails.
+  Even the first write can reach the sensor before a timeout.
 
 ### Sample freshness
 
@@ -238,6 +239,9 @@ missed:
 | Fresh sample | A newly observed conversion, established by `CONVERSION_READY_FLAG` or a counter advance, with duplicate-counter rejection. |
 | Cached sample | RAM copy of the last successful decode: `getLastSample()`, `hasSample()`, `sampleTimestampMs()`, `sampleAgeMs()`. |
 | Not ready | Fresh reads return `MEASUREMENT_NOT_READY`; `tryRead*()` return `OK` with `didRead = false`. |
+
+Synchronous fresh reads report `NOT_INITIALIZED`, `OFFLINE` or poll-job
+`BUSY` before checking readiness, even during a conversion wait.
 
 The sample counter is modulo 16, so counter-only freshness cannot detect a
 missed full wrap. Once a baseline exists, readiness polls preserve FLAGS and use
