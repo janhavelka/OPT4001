@@ -58,6 +58,7 @@ struct FakeBus {
   uint32_t oneShotReadyAtMs = UINT32_MAX;
   uint32_t continuousReadyAtMs = UINT32_MAX;
   bool autoCompleteConversions = true;
+  bool retainReadyOnConfig = false;
   bool gpioLevel = true;
 
   FakeBus() {
@@ -154,7 +155,9 @@ Status fakeWrite(uint8_t addr, const uint8_t* data, size_t len, uint32_t, void* 
     if (reg == cmd::REG_CONFIGURATION) {
       const Mode mode =
           static_cast<Mode>((value & cmd::MASK_MODE) >> cmd::BIT_MODE);
-      bus->registers[cmd::REG_FLAGS] &= static_cast<uint16_t>(~cmd::MASK_CONVERSION_READY_FLAG);
+      if (!bus->retainReadyOnConfig) {
+        bus->registers[cmd::REG_FLAGS] &= static_cast<uint16_t>(~cmd::MASK_CONVERSION_READY_FLAG);
+      }
       bus->oneShotReadyAtMs = UINT32_MAX;
       bus->continuousReadyAtMs = UINT32_MAX;
       if (mode == Mode::CONTINUOUS) {
@@ -2983,6 +2986,202 @@ void test_fresh_repeated_same_counter_is_not_fresh() {
   TEST_ASSERT_FALSE(didRead);
 }
 
+static void seedUnconsumedReadyFlag(OPT4001::OPT4001& dev, FakeBus& bus) {
+  bus.autoCompleteConversions = false;
+  Config cfg = makeConfig(bus);
+  cfg.mode = Mode::CONTINUOUS;
+  cfg.intDirection = IntDirection::PIN_INPUT;
+  TEST_ASSERT_TRUE(dev.begin(cfg).ok());
+  for (uint8_t counter = 0; counter < 2; ++counter) {
+    bus.nowMs += 100;
+    seedSample(bus, cmd::REG_RESULT, 0, 320 + counter, counter);
+    markConversionReady(bus);
+    const uint32_t firstRead = bus.readCalls;
+    Sample sample;
+    TEST_ASSERT_TRUE(dev.readSample(sample).ok());
+    TEST_ASSERT_EQUAL_UINT8(counter, sample.counter);
+    TEST_ASSERT_EQUAL_UINT8(counter == 0 ? cmd::REG_FLAGS : cmd::REG_RESULT_LSB_CRC,
+                            bus.readRegs[firstRead]);
+  }
+  TEST_ASSERT_EQUAL_HEX16(0x0004, bus.registers[cmd::REG_FLAGS]);
+}
+
+static void assertFrozenResultThenAdvance(OPT4001::OPT4001& dev, FakeBus& bus) {
+  const bool hadSample = dev.hasSample();
+  const uint32_t timestamp = dev.sampleTimestampMs();
+  const uint16_t flagsBefore = bus.registers[cmd::REG_FLAGS];
+  Sample sample;
+  TEST_ASSERT_TRUE(dev.readSample(sample).is(Err::MEASUREMENT_NOT_READY));
+  bus.nowMs += 100;
+  bool didRead = true;
+  TEST_ASSERT_TRUE(dev.tryReadFreshSample(sample, didRead).ok());
+  TEST_ASSERT_FALSE(didRead);
+  TEST_ASSERT_EQUAL_HEX16(flagsBefore, bus.registers[cmd::REG_FLAGS]);
+  Flags flags;
+  TEST_ASSERT_TRUE(dev.readFlags(flags).ok());
+  TEST_ASSERT_EQUAL((flagsBefore & cmd::MASK_CONVERSION_READY_FLAG) != 0, flags.conversionReady);
+  TEST_ASSERT_TRUE(dev.readSample(sample).is(Err::MEASUREMENT_NOT_READY));
+  TEST_ASSERT_EQUAL(hadSample, dev.hasSample());
+  TEST_ASSERT_EQUAL_UINT32(timestamp, dev.sampleTimestampMs());
+  for (int i = 0; i < 2; ++i) {
+    TEST_ASSERT_TRUE(dev.readLatestSample(sample).ok());
+    TEST_ASSERT_EQUAL_UINT8(1, sample.counter);
+    TEST_ASSERT_EQUAL_UINT32(321, sample.mantissa);
+  }
+  // Simulate the next conversion (external trigger when in power-down).
+  bus.nowMs += 100;
+  seedSample(bus, cmd::REG_RESULT, 0, 322, 2);
+  markConversionReady(bus);
+  TEST_ASSERT_TRUE(dev.readSample(sample).ok());
+  TEST_ASSERT_EQUAL_UINT8(2, sample.counter);
+  TEST_ASSERT_EQUAL_UINT32(bus.nowMs, dev.sampleTimestampMs());
+  bus.nowMs += 100;
+  TEST_ASSERT_TRUE(dev.readSample(sample).is(Err::MEASUREMENT_NOT_READY));
+}
+
+static void checkSameDeviceReconfiguration(bool retainReady) {
+  enum class Change { POWER_DOWN, SET_MODE, CONFIGURE, POLL_CONFIGURE, WRITE_CONFIG };
+  for (Change change : {Change::POWER_DOWN, Change::SET_MODE, Change::CONFIGURE,
+                        Change::POLL_CONFIGURE, Change::WRITE_CONFIG}) {
+    FakeBus bus;
+    bus.retainReadyOnConfig = retainReady;
+    OPT4001::OPT4001 dev;
+    seedUnconsumedReadyFlag(dev, bus);
+    const uint32_t writes = bus.writeCalls;
+    const uint32_t reads = bus.readCalls;
+    const uint32_t successes = dev.totalSuccess();
+    switch (change) {
+      case Change::POWER_DOWN:
+        TEST_ASSERT_TRUE(dev.powerDown().ok());
+        TEST_ASSERT_EQUAL_UINT32(writes + 1, bus.writeCalls);
+        TEST_ASSERT_EQUAL_UINT32(successes + 1, dev.totalSuccess());
+        break;
+      case Change::SET_MODE:
+        TEST_ASSERT_TRUE(dev.setMode(Mode::POWER_DOWN).ok());
+        break;
+      case Change::CONFIGURE:
+        TEST_ASSERT_TRUE(dev.configureMeasurement(Range::RANGE_2, ConversionTime::MS_100,
+                                                  Mode::CONTINUOUS).ok());
+        break;
+      case Change::POLL_CONFIGURE:
+        TEST_ASSERT_TRUE(dev.startConfigureMeasurement(Range::RANGE_2, ConversionTime::MS_100,
+                                                       Mode::POWER_DOWN, false).inProgress());
+        for (int i = 1; i <= 4; ++i) {
+          const Status st = dev.poll(bus.nowMs, 1);
+          TEST_ASSERT_TRUE(i == 4 ? st.ok() : st.inProgress());
+          TEST_ASSERT_EQUAL_UINT32(writes + i, bus.writeCalls);
+        }
+        break;
+      case Change::WRITE_CONFIG:
+        TEST_ASSERT_TRUE(dev.writeConfiguration(bus.registers[cmd::REG_CONFIGURATION] &
+                                                ~cmd::MASK_MODE).ok());
+        break;
+    }
+    TEST_ASSERT_EQUAL_UINT32(reads, bus.readCalls);
+    TEST_ASSERT_EQUAL_HEX16(retainReady ? 0x0004 : 0, bus.registers[cmd::REG_FLAGS]);
+    TEST_ASSERT_EQUAL(change == Change::WRITE_CONFIG, dev.hasSample());
+    if (change != Change::CONFIGURE) {
+      TEST_ASSERT_TRUE(dev.getMode() == Mode::POWER_DOWN);
+      TEST_ASSERT_TRUE(dev.startReadSample().is(Err::MEASUREMENT_NOT_READY));
+    }
+    assertFrozenResultThenAdvance(dev, bus);
+  }
+}
+
+void test_reconfigure_when_ready_clears() {
+  checkSameDeviceReconfiguration(false);
+}
+
+void test_reconfigure_when_ready_survives() {
+  checkSameDeviceReconfiguration(true);
+}
+
+void test_failed_recovery_preserves_trusted_counter() {
+  for (uint32_t write = 1; write <= 4; ++write) {
+    FakeBus bus;
+    OPT4001::OPT4001 dev;
+    seedUnconsumedReadyFlag(dev, bus);
+    const uint32_t writes = bus.writeCalls;
+    const uint32_t reads = bus.readCalls;
+    const uint32_t timestamp = dev.sampleTimestampMs();
+    bus.failWriteCall = writes + write;
+    assertStatusSame(bus.indexedWriteError, dev.recover());
+    TEST_ASSERT_TRUE(dev.isInitialized() && dev.state() == DriverState::DEGRADED);
+    TEST_ASSERT_EQUAL_UINT32(reads + 1, bus.readCalls);
+    TEST_ASSERT_EQUAL_UINT8(cmd::REG_DEVICE_ID, bus.readRegs[reads]);
+    TEST_ASSERT_EQUAL_UINT32(writes + write, bus.writeCalls);
+    if (write == 1) {
+      TEST_ASSERT_EQUAL_UINT8(cmd::REG_THRESHOLD_L, bus.writeFirstBytes[writes]);
+    }
+    assertHardwareConfigDirty(dev, write > 1);
+    TEST_ASSERT_EQUAL(write != 3, dev._hwBurstEnabled);
+    TEST_ASSERT_EQUAL_HEX16(0x0004, bus.registers[cmd::REG_FLAGS]);
+    TEST_ASSERT_TRUE(dev.hasSample());
+    TEST_ASSERT_EQUAL_UINT32(timestamp, dev.sampleTimestampMs());
+    assertFrozenResultThenAdvance(dev, bus);
+  }
+}
+
+void test_identity_and_power_down_failures_preserve_freshness() {
+  for (Err error : {Err::I2C_ERROR, Err::DEVICE_ID_MISMATCH, Err::I2C_TIMEOUT}) {
+    FakeBus bus;
+    OPT4001::OPT4001 dev;
+    seedUnconsumedReadyFlag(dev, bus);
+    if (error == Err::I2C_TIMEOUT) {
+      bus.writeStatus = Status::Error(error, "power-down failed");
+      TEST_ASSERT_TRUE(dev.powerDown().is(error));
+    } else {
+      if (error == Err::I2C_ERROR) {
+        bus.readStatus = Status::Error(error, "identity failed");
+      } else {
+        bus.registers[cmd::REG_DEVICE_ID] = 0;
+      }
+      TEST_ASSERT_TRUE(dev.recover().is(error));
+      bus.readStatus = Status::Ok();
+    }
+    TEST_ASSERT_TRUE(dev.getMode() == Mode::CONTINUOUS);
+    TEST_ASSERT_TRUE(dev.hasSample());
+    assertFrozenResultThenAdvance(dev, bus);
+  }
+}
+
+void test_reset_recovery_and_new_binding_accept_same_first_counter() {
+  enum class Boundary { RESET, POLL_RESET, EXTERNAL_RESET, BIND };
+  for (Boundary boundary : {Boundary::RESET, Boundary::POLL_RESET,
+                            Boundary::EXTERNAL_RESET, Boundary::BIND}) {
+    FakeBus bus;
+    OPT4001::OPT4001 dev;
+    seedUnconsumedReadyFlag(dev, bus);
+    switch (boundary) {
+      case Boundary::RESET:
+        TEST_ASSERT_TRUE(dev.resetAndReapply().ok());
+        break;
+      case Boundary::POLL_RESET:
+        TEST_ASSERT_TRUE(dev.startResetAndReapply().inProgress());
+        TEST_ASSERT_TRUE(dev.poll(bus.nowMs, 5).ok());
+        break;
+      case Boundary::EXTERNAL_RESET:
+        bus.resetToDefaults();
+        TEST_ASSERT_TRUE(dev.recover().ok());
+        break;
+      case Boundary::BIND:
+        TEST_ASSERT_TRUE(dev.bind(dev.getConfig()).ok());
+        TEST_ASSERT_TRUE(dev.startAttach().inProgress());
+        TEST_ASSERT_TRUE(dev.poll(bus.nowMs, 5).ok());
+        break;
+    }
+    TEST_ASSERT_FALSE(dev.hasSample());
+    bus.autoCompleteConversions = false;
+    bus.nowMs += 100;
+    seedSample(bus, cmd::REG_RESULT, 0, 999, 1);
+    markConversionReady(bus);
+    Sample sample;
+    TEST_ASSERT_TRUE(dev.readSample(sample).ok());
+    TEST_ASSERT_EQUAL_UINT8(1, sample.counter);
+    TEST_ASSERT_EQUAL_UINT32(999, sample.mantissa);
+  }
+}
+
 void test_fresh_counter_wrap_15_to_0_is_fresh() {
   FakeBus bus;
   OPT4001::OPT4001 dev;
@@ -5277,6 +5476,11 @@ int main() {
   RUN_TEST(test_fresh_continuous_first_sample_is_fresh);
   RUN_TEST(test_fresh_repeated_same_counter_is_not_fresh);
   RUN_TEST(test_fresh_counter_wrap_15_to_0_is_fresh);
+  RUN_TEST(test_reconfigure_when_ready_clears);
+  RUN_TEST(test_reconfigure_when_ready_survives);
+  RUN_TEST(test_failed_recovery_preserves_trusted_counter);
+  RUN_TEST(test_identity_and_power_down_failures_preserve_freshness);
+  RUN_TEST(test_reset_recovery_and_new_binding_accept_same_first_counter);
   RUN_TEST(test_fresh_same_lux_changed_counter_is_fresh);
   RUN_TEST(test_fresh_one_shot_elapsed_without_flag_is_not_ready);
   RUN_TEST(test_fresh_one_shot_flag_set_returns_sample);

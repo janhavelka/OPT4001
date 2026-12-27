@@ -247,7 +247,9 @@ The sample counter is modulo 16, so counter-only freshness cannot detect a
 missed full wrap. Once a baseline exists, readiness polls preserve FLAGS and use
 the counter. Even an explicitly read ready flag can be left over from an earlier
 counter-based read, so equal counters are conservatively rejected. Poll faster
-than 16 conversions when every conversion matters.
+than 16 conversions when every conversion matters. Power-down, measurement
+changes and failed recovery preserve the trusted counter. A new binding,
+device reset or successful `recover()` starts a new sequence.
 
 `Config::nowMs` is the authoritative clock when supplied. Otherwise `tick()` and
 `poll()` update the driver's caller clock. Blocking helpers require a progressing

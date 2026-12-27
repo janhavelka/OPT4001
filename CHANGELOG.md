@@ -175,6 +175,8 @@ represent published releases.
 
 ### Fixed
 
+- Power-down, same-device configuration changes and failed recovery preserve
+  duplicate detection even if a previous conversion left its ready flag set.
 - Synchronous fresh reads report offline or poll ownership errors before
   checking readiness, including cached evidence and short blocking waits.
 - Threshold setters retain the desired configuration and report the first

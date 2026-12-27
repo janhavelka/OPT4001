@@ -108,6 +108,20 @@ ready flag can also remain set after a counter-based read. Use
 `readLatestSample()` when freshness cannot be established, and sample faster
 than a full counter wrap when every conversion matters.
 
+Power-down and same-device reconfiguration preserve the last trusted counter
+even when they clear the published sample and transient readiness. A later
+conversion with a changed counter can still be read, including after an
+external trigger. [TI SBOS993A](../reference/OPT4001_datasheet.pdf#page=32),
+§8.4.1 and §8.6.1.13, Figure 8-36, specify clearing ready on a read or a
+nonzero write to FLAGS. They leave retention across a CONFIGURATION write
+unspecified. The driver needs no additional FLAGS read in either case.
+
+A failed `recover()` preserves the counter and cached sample. A new binding,
+reset or successful recovery starts a new sequence so the first conversion
+after a possible external reset can reuse the previous counter. If no reset
+occurred, a retained flag and result can therefore repeat across successful
+recovery. Reserve `recover()` for resynchronization.
+
 ## Poll-Chunked Jobs
 
 Shared-bus owners can use:

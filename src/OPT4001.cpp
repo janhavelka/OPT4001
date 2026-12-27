@@ -389,7 +389,7 @@ Status OPT4001::powerDown() {
     return st;
   }
   _config.mode = Mode::POWER_DOWN;
-  _clearRuntimeState();
+  _clearMeasurementState();
   return Status::Ok();
 }
 
@@ -431,9 +431,12 @@ Status OPT4001::recover() {
     return st;
   }
 
-  _clearRuntimeState();
   st = _applyConfig();
-  if (!st.ok() && startedOffline) {
+  if (st.ok()) {
+    // Recovery may follow an external reset. Only a completed recovery
+    // starts a new counter sequence.
+    _lastFreshCounterValid = false;
+  } else if (startedOffline) {
     _reassertOfflineLatch();
   }
   return st;
@@ -2836,7 +2839,7 @@ void OPT4001::_armReadinessRetry(uint32_t nowMs) {
 
 void OPT4001::_finishApplyConfig(uint32_t nowMs) {
   _clearHardwareConfigDirty();
-  _clearRuntimeState();
+  _clearMeasurementState();
 
   if (_config.mode == Mode::CONTINUOUS) {
     _conversionStarted = true;
@@ -2864,6 +2867,14 @@ void OPT4001::_clearHardwareConfigDirty() {
 }
 
 void OPT4001::_clearRuntimeState() {
+  _clearMeasurementState();
+  _lastFreshCounterValid = false;
+  _lastFreshCounter = 0;
+}
+
+void OPT4001::_clearMeasurementState() {
+  // A mode change can leave both the old result and its ready flag intact.
+  // Keep the trusted counter independently of transient evidence and caches.
   _readinessRetryArmed = false;
   _pollReadDeadlineArmed = false;
   _sampleAvailable = false;
@@ -2876,8 +2887,6 @@ void OPT4001::_clearRuntimeState() {
   _lastBurst = BurstFrame{};
   _lastBurstValid = false;
   _pendingMode = Mode::POWER_DOWN;
-  _lastFreshCounterValid = false;
-  _lastFreshCounter = 0;
   _lastCounter = 0;
   _lastAdcCodes = 0;
   _lastLux = 0.0f;

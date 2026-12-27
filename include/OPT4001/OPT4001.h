@@ -251,6 +251,7 @@ public:
 
   /// Explicit, error-reporting power down. Performs one tracked CONFIGURATION
   /// write and updates the cached mode/runtime state only after success.
+  /// Keeps the trusted fresh counter to reject a retained result.
   Status powerDown();
 
   bool isInitialized() const { return _initialized; }
@@ -271,7 +272,8 @@ public:
   /// this after OFFLINE state or suspected dirty hardware/cache state from raw
   /// writes, partial multi-register application, brownout, or external reset.
   /// Success re-applies cached configuration, clears dirty config state, and
-  /// returns to `READY`. Failure remains health-tracked; an originally `OFFLINE`
+  /// returns to `READY`. Success starts a new counter sequence to support
+  /// external resets. Failure preserves duplicate detection. An originally `OFFLINE`
   /// driver remains latched offline unless recovery fully succeeds.
   Status recover();
   /// Perform the documented general-call reset (address 0x00, data 0x06).
@@ -400,6 +402,7 @@ public:
   /// returned again after a frame warning.
   /// Equal valid counters are conservatively rejected, even with a ready flag:
   /// a latched flag can describe an already consumed counter-based sample.
+  /// This check survives same-device mode and configuration changes.
   /// Exactly 16 (or a multiple of 16) conversions between reads can alias;
   /// readLatestSample() is available when duplicate acceptance is intentional.
   /// Resolving the initial ready flag consumes clear-on-read threshold flags.
@@ -741,6 +744,7 @@ private:
   void _markHardwareConfigDirty(const Status& st);
   void _clearHardwareConfigDirty();
   void _clearRuntimeState();
+  void _clearMeasurementState();
   void _cacheSampleAt(const Sample& sample, uint32_t nowMs);
   void _cacheSample(const Sample& sample);
   void _markFreshSampleConsumedAt(const Sample& sample, uint32_t nowMs);
