@@ -27,8 +27,12 @@ library artifact via `library.json`.
 
 ## Validation
 
-- [Code audit](code_audit.md) — verification and remediation report for all original
-  findings and follow-ups, with decisions, regression evidence, and validation limits.
+- [Audit triage](audit-triage.md) — start here for current findings, individual
+  verdicts, reproductions and outstanding hardware questions as of 2026-12-27.
+- [December functional audit](functional-audit-2026-12-25.md) — the three
+  reported driver issues and proposed regression tests.
+- [September code audit](code_audit.md) — historical fixes, follow-ups and
+  validation results for the earlier findings.
 - [Hardware validation procedure](validation/hardware-validation-procedure.md) —
   repeatable board / HIL bring-up procedure and command sequences.
 - [Release checklist](validation/release-checklist.md) — local checks, CI,

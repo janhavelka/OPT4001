@@ -2,7 +2,10 @@
 
 2026-12-25 · [`main` at `58bd2843a4cf`](https://github.com/janhavelka/OPT4001/commit/58bd2843a4cfe7540d95e0b886648e824dce291d)
 
-**3 confirmed functional bugs.**
+> **2026-12-27 review** · [Two software defects confirmed, one power-down
+> scenario conditional on flag retention](audit-triage.md#december-findings).
+> The [original assessment](https://github.com/janhavelka/OPT4001/blob/2713a9fa852f38dfe16580239c0df77191c12b84/docs/functional-audit-2026-12-25.md)
+> counted all three as confirmed. The dated observations below used a host model.
 
 ## Scope and evidence
 

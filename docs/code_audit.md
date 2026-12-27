@@ -1,5 +1,8 @@
 # OPT4001 audit verification and remediation
 
+> **Historical report** · See the [2026-12-27 recheck](audit-triage.md#september-findings)
+> for individual verdicts and corrections to the original claims.
+
 Reviewed on 2026-09-08. This is the completion report for the audit and its nine
 follow-up items A-I, including the fixes already staged when work began.
 
