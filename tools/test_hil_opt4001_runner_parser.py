@@ -52,6 +52,35 @@ class HilOpt4001RunnerParserTest(unittest.TestCase):
         self.assertIn("state", arduino)  # health/state alias
         self.assertIn("drv", idf)        # health/state alias
 
+    def test_timing_and_fifo_plans_use_cli_indices_and_read_history(self) -> None:
+        for cli in ("arduino", "idf"):
+            with self.subTest(cli=cli):
+                args = hil.parse_args(["--cli", cli, "--group", "ctime", "--group", "fifo"])
+                commands = hil.selected_commands(args)
+                for index in range(12):
+                    self.assertEqual([f"ctime {index}", "read"], commands[2 * index:2 * index + 2])
+                self.assertEqual(["measure auto 8 cont 1", "burst 1", "readburst"], commands[24:27])
+                slots = ["slot 1", "slot 2", "slot 3"]
+                if cli == "arduino":
+                    slots.insert(0, "slot 0")
+                self.assertEqual(slots, commands[27:])
+
+    def test_interrupt_and_reset_groups_require_opt_in(self) -> None:
+        for cli, polarity in (("arduino", "low"), ("idf", "0")):
+            with self.subTest(cli=cli):
+                args = ["--cli", cli, "--group", "all-safe", "--dry-run"]
+                code, output = self.run_main(args)
+                self.assertEqual(0, code)
+                self.assertNotIn("int ", output)
+                self.assertNotIn("resetreapply", output)
+                commands = hil.selected_commands(hil.parse_args(args + ["--include-int"]))
+                self.assertEqual(["int latch 1", f"int pol {polarity}", "int faults 1",
+                                  "threshold 1 1000", "int th 1 1000", "intpin", "flags",
+                                  "int ready", "int fifo"], commands[-9:])
+                code, output = self.run_main(args + ["--include-fault"])
+                self.assertEqual(2, code)
+                self.assertNotIn("resetreapply", output)
+
     def test_dry_run_lists_commands_without_hardware_pass_claim(self) -> None:
         code, output = self.run_main(["--dry-run", "--cli", "arduino", "--group", "smoke"])
 

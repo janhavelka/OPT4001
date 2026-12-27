@@ -14,9 +14,6 @@ from typing import Iterable
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 
-ARDUINO_CTIME_VALUES = [str(i) for i in range(12)]
-IDF_CTIME_VALUES = ["600", "1", "2", "3", "6", "12", "25", "50", "100", "200", "400", "800"]
-
 FAIL_PATTERNS = [
     re.compile(r"\bUNKNOWN COMMAND\b", re.IGNORECASE),
     re.compile(r"^[ \t]*(?:>[ \t]*)?(?:\[W\][ \t]*)?Usage:", re.IGNORECASE | re.MULTILINE),
@@ -99,30 +96,22 @@ def command_key(command: str) -> str:
 
 def command_groups(cli: str, stress_count: int, benchmark_command: str,
                    benchmark_count: int) -> dict[str, list[str]]:
-    benchmark = [benchmark_command for _ in range(benchmark_count)]
-    if cli == "arduino":
-        ctime = [item for value in ARDUINO_CTIME_VALUES for item in (f"ctime {value}", "read")]
-        return {
-            "smoke": ["version", "scan", "probe", "id", "cfg", "state", "read", "lux", "selftest"],
-            "ctime": ctime,
-            "stress": [f"stress {stress_count}", f"stress_mix {stress_count}"],
-            "benchmark": benchmark,
-            "status": ["flags", "status_raw"],
-            "fifo": ["measure auto 8 cont 1", "burst 1", "readburst", "slot 0", "slot 1", "slot 2", "slot 3"],
-            "int": ["int latch 1", "int pol low", "int faults 1", "threshold 1 1000", "int th 1 1000", "intpin", "flags", "int ready", "int fifo"],
-            "fault": ["drv", "state", "probe", "recover", "resetreapply", "cfg", "selftest"],
-        }
-
-    ctime = [item for value in IDF_CTIME_VALUES for item in (f"ctime {value}", "read")]
+    arduino = cli == "arduino"
+    # IDF slot 0 tries another fresh read immediately after readburst, which
+    # already includes the current result. The Arduino command waits for it.
+    slots = range(4) if arduino else range(1, 4)
     return {
-        "smoke": ["version", "scan", "probe", "id", "cfg", "drv", "read", "lux", "selftest"],
-        "ctime": ctime,
+        "smoke": ["version", "scan", "probe", "id", "cfg", "state" if arduino else "drv",
+                  "read", "lux", "selftest"],
+        "ctime": [cmd for index in range(12) for cmd in (f"ctime {index}", "read")],
         "stress": [f"stress {stress_count}", f"stress_mix {stress_count}"],
-        "benchmark": benchmark,
+        "benchmark": [benchmark_command] * benchmark_count,
         "status": ["flags", "status_raw"],
-        "fifo": ["range 12", "mode 3", "ready", "burst", "fifo"],
-        "int": ["latch 1", "pol 0", "fault 0", "threshold lux 1 1000", "int threshold", "int pin", "flags", "int ready", "int fifo"],
-        "fault": ["drv", "probe", "recover", "resetreapply", "cfg", "selftest"],
+        "fifo": ["measure auto 8 cont 1", "burst 1", "readburst", *[f"slot {i}" for i in slots]],
+        "int": ["int latch 1", "int pol low" if arduino else "int pol 0", "int faults 1",
+                "threshold 1 1000", "int th 1 1000", "intpin", "flags", "int ready", "int fifo"],
+        "fault": (["drv", "state"] if arduino else ["drv"]) +
+                 ["probe", "recover", "resetreapply", "cfg", "selftest"],
     }
 
 
@@ -135,9 +124,8 @@ def selected_commands(args: argparse.Namespace) -> list[str]:
 
     commands: list[str] = []
     for group in selected:
-        if group in ("int", "fault"):
-            continue
-        commands.extend(groups[group])
+        if group not in ("int", "fault"):
+            commands.extend(groups[group])
 
     if args.include_int:
         commands.extend(groups["int"])
