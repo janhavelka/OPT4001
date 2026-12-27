@@ -39,11 +39,15 @@ specific when the adapter can distinguish them:
 A successful transport read with an unexpected fixed-pattern `DEVICE_ID` returns
 `DEVICE_ID_MISMATCH`.
 
-`INVALID_CONFIG` and `INVALID_PARAM` are reserved for integration/validation
-failures, including a missing adapter handle. They do not change device health.
-An adapter must report bus faults with an `I2C_*` status rather than hiding them
-behind a validation code. A READY health snapshot does not override an explicit
-configuration error returned by an API call.
+`INVALID_CONFIG` and `INVALID_PARAM` indicate integration or validation
+failures, including a missing adapter handle. An adapter may also refuse a
+transfer locally with `BUSY` or `OFFLINE`. These refusals leave device health
+and known hardware settings unchanged. Blocking reads return a refused start
+immediately. They wait only when a conversion is pending.
+
+Report bus faults with an `I2C_*` status. Use `I2C_NACK_ADDR` only for a
+definite address-phase rejection and `I2C_ERROR` for a NACK of unknown phase.
+A READY health snapshot does not override an explicit configuration error.
 
 ## Clock And Waits
 

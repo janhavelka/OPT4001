@@ -242,6 +242,8 @@ missed:
 
 Synchronous fresh reads report `NOT_INITIALIZED`, `OFFLINE` or poll-job
 `BUSY` before checking readiness, even during a conversion wait.
+A blocking read can wait for an existing one-shot. It returns immediately
+if the adapter refuses to start a new one.
 
 The sample counter is modulo 16, so counter-only freshness cannot detect a
 missed full wrap. Once a baseline exists, readiness polls preserve FLAGS and use

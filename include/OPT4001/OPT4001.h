@@ -461,6 +461,8 @@ public:
   /// configured, is called between polls. On `CRC_ERROR`, sample/lux output is
   /// still populated. A timeout does not cancel an in-flight hardware one-shot;
   /// later readiness polling may still consume that conversion.
+  /// A pending one-shot can be awaited. If the adapter refuses a new start
+  /// with BUSY, the caller receives that status immediately.
   /// @pre `Config::nowMs` must be configured, monotonic, and non-blocking.
   /// Consecutive wait-loop observations must be less than 2^32 ms apart.
   /// The full uint32_t timeout range is supported across clock wrap.

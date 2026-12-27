@@ -15,9 +15,10 @@ namespace OPT4001 {
 /// `timeoutMs` as their per-transaction bound. They must map platform errors to
 /// `OPT4001::Status`, must externally serialize shared-bus access, and must not
 /// re-enter public methods on the same driver instance.
-/// Return `I2C_*` errors for bus faults. `INVALID_PARAM`/`INVALID_CONFIG` describe
-/// local validation/precondition failures and do not affect device health,
-/// including when returned by an application transport callback.
+/// Return `I2C_*` errors for bus faults. Reserve `I2C_NACK_ADDR` for definite
+/// address-phase rejection. Use `I2C_ERROR` if the NACK phase is unknown.
+/// `INVALID_PARAM`, `INVALID_CONFIG`, `BUSY` and `OFFLINE` indicate local
+/// refusal before transfer and do not affect device health.
 using I2cWriteFn = Status (*)(uint8_t addr, const uint8_t* data, size_t len,
                               uint32_t timeoutMs, void* user);
 

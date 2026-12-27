@@ -2173,6 +2173,23 @@ void test_fresh_read_admission_during_attach_reset_and_pending_one_shot() {
   TEST_ASSERT_TRUE(dev.poll(bus.nowMs, 5).ok());
 }
 
+void test_blocking_read_propagates_refused_one_shot_start() {
+  FakeBus bus;
+  Config cfg = makeConfig(bus);
+  cfg.cooperativeYield = fakeAdvancingYield;
+  OPT4001::OPT4001 dev;
+  TEST_ASSERT_TRUE(dev.begin(cfg).ok());
+  const uint32_t now = bus.nowMs, reads = bus.readCalls, writes = bus.writeCalls;
+  bus.writeStatus = Status::Error(Err::BUSY, "adapter busy", 81);
+  Sample sample;
+  assertStatusSame(bus.writeStatus, dev.readFreshBlocking(sample, 2));
+  TEST_ASSERT_EQUAL_UINT32(now, bus.nowMs);
+  TEST_ASSERT_EQUAL_UINT32(reads, bus.readCalls);
+  TEST_ASSERT_EQUAL_UINT32(writes + 1, bus.writeCalls);
+  TEST_ASSERT_FALSE(dev._conversionStarted);
+  TEST_ASSERT_EQUAL_UINT32(0, dev.totalFailures());
+}
+
 void test_poll_busy_blocks_tick_and_synchronous_i2c() {
   FakeBus bus;
   OPT4001::OPT4001 dev;
@@ -3648,6 +3665,7 @@ void test_threshold_timeout_after_low_store_preserves_desired_settings() {
 
 void test_threshold_delivery_uncertainty_and_first_cause() {
   for (Err error : {Err::I2C_NACK_ADDR, Err::INVALID_CONFIG, Err::INVALID_PARAM,
+                    Err::BUSY, Err::OFFLINE,
                     Err::I2C_ERROR, Err::I2C_BUS, Err::I2C_NACK_DATA, Err::I2C_TIMEOUT}) {
     FakeBus bus;
     OPT4001::OPT4001 dev;
@@ -3656,9 +3674,10 @@ void test_threshold_delivery_uncertainty_and_first_cause() {
     bus.writeStatus = Status::Error(error, "adapter failure", 81);
     const Status st = dev.setThresholds({0, 1}, {0, 2});
     assertStatusSame(bus.writeStatus, st);
-    const bool validation = error == Err::INVALID_PARAM || error == Err::INVALID_CONFIG;
-    const bool uncertain = !validation && error != Err::I2C_NACK_ADDR;
-    TEST_ASSERT_EQUAL_UINT32(validation ? 0 : 1, dev.totalFailures());
+    const bool refused = error == Err::INVALID_PARAM || error == Err::INVALID_CONFIG ||
+                         error == Err::BUSY || error == Err::OFFLINE;
+    const bool uncertain = !refused && error != Err::I2C_NACK_ADDR;
+    TEST_ASSERT_EQUAL_UINT32(refused ? 0 : 1, dev.totalFailures());
     TEST_ASSERT_EQUAL_UINT32(0, dev.totalSuccess());
     assertHardwareConfigDirty(dev, uncertain);
     const uint32_t calls = bus.readCalls + bus.writeCalls;
@@ -3676,11 +3695,14 @@ void test_threshold_delivery_uncertainty_and_first_cause() {
   bus.failWriteCall = bus.writeCalls + 1;
   TEST_ASSERT_TRUE(dev.enableThresholdInterrupt({0, 1}, {0, 2}).is(Err::I2C_NACK_ADDR));
   assertHardwareConfigDirty(dev, false);
+  bus.failWriteCall = bus.writeCalls + 1;
+  assertStatusSame(bus.indexedWriteError, dev.writeRegister16(cmd::REG_THRESHOLD_L, 1));
+  assertHardwareConfigDirty(dev, false);
   bus.failWriteCall = bus.writeCalls + 2;
   TEST_ASSERT_TRUE(dev.setThresholds({0, 1}, {0, 2}).is(Err::I2C_NACK_ADDR));
   assertHardwareConfigDirty(dev, true);
   assertHardwareConfigDirtyError(dev, bus.indexedWriteError);
-  TEST_ASSERT_EQUAL_UINT32(2, dev.totalFailures());
+  TEST_ASSERT_EQUAL_UINT32(3, dev.totalFailures());
   TEST_ASSERT_EQUAL_UINT32(1, dev.totalSuccess());
 }
 
@@ -4116,6 +4138,11 @@ void test_successful_raw_config_write_marks_hardware_config_dirty() {
   TEST_ASSERT_TRUE(dev.getSettings(snap).ok());
   TEST_ASSERT_TRUE(snap.hardwareConfigDirty);
   TEST_ASSERT_TRUE(snap.hardwareConfigDirtyError.ok());
+
+  bus.timeoutAfterLowStore = true;
+  TEST_ASSERT_TRUE(dev.setThresholds({0, 1}, {0, 2}).is(Err::I2C_TIMEOUT));
+  assertHardwareConfigDirty(dev, true);
+  assertHardwareConfigDirtyError(dev, Status::Ok());
 
   st = dev.recover();
   TEST_ASSERT_TRUE(st.ok());
@@ -4879,7 +4906,7 @@ void test_nonburst_history_rejects_fifo_shift_without_consuming_counter() {
 }
 
 void test_callback_validation_is_health_neutral_but_bus_fault_is_tracked() {
-  for (Err code : {Err::INVALID_PARAM, Err::INVALID_CONFIG}) {
+  for (Err code : {Err::INVALID_PARAM, Err::INVALID_CONFIG, Err::BUSY, Err::OFFLINE}) {
     FakeBus bus;
     OPT4001::OPT4001 dev;
     TEST_ASSERT_TRUE(dev.begin(makeConfig(bus)).ok());
@@ -4890,8 +4917,14 @@ void test_callback_validation_is_health_neutral_but_bus_fault_is_tracked() {
         static_cast<uint8_t>(dev.readDeviceId(raw).code));
     TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(code),
         static_cast<uint8_t>(dev.clearConversionReadyFlag().code));
+    assertStatusSame(bus.writeStatus, dev.enableThresholdInterrupt({0, 1}, {0, 2}));
+    assertStatusSame(bus.writeStatus, dev.writeRegister16(cmd::REG_THRESHOLD_L, 1));
+    assertStatusSame(bus.writeStatus, dev.writeRegister16(cmd::REG_INT_CONFIGURATION, 0));
+    TEST_ASSERT_TRUE(dev._hwBurstEnabled);
+    assertHardwareConfigDirty(dev, false);
     TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(code),
         static_cast<uint8_t>(dev.softReset().code));
+    TEST_ASSERT_TRUE(dev._hwBurstEnabled);
     TEST_ASSERT_EQUAL_UINT32(0U, dev.totalFailures());
     TEST_ASSERT_EQUAL_UINT32(0U, dev.totalSuccess());
     TEST_ASSERT_TRUE(dev.isOnline());
@@ -5521,6 +5554,7 @@ int main() {
   RUN_TEST(test_poll_read_burst_delay_gate_consumes_no_instruction);
   RUN_TEST(test_fresh_read_admission_precedes_timing_gpio_and_cached_evidence);
   RUN_TEST(test_fresh_read_admission_during_attach_reset_and_pending_one_shot);
+  RUN_TEST(test_blocking_read_propagates_refused_one_shot_start);
   RUN_TEST(test_poll_busy_blocks_tick_and_synchronous_i2c);
   RUN_TEST(test_poll_read_burst_fifo_full_gate_uses_four_sample_cadence);
   RUN_TEST(test_poll_read_burst_one_shot_forced_auto_gate_uses_full_budget);

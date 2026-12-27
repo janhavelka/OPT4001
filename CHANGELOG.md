@@ -185,6 +185,8 @@ represent published releases.
   duplicate detection even if a previous conversion left its ready flag set.
 - Synchronous fresh reads report offline or poll ownership errors before
   checking readiness, including cached evidence and short blocking waits.
+- Local adapter refusals preserve health and known hardware settings.
+  Blocking reads propagate a refused one-shot start immediately.
 - Threshold setters retain the desired configuration and report the first
   dirty cause when a changed low threshold may have reached the device.
 - Failed Arduino and ESP-IDF profile changes restore the previous initialized,

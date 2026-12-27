@@ -101,6 +101,16 @@ bool rawWriteCanDirtyCachedSettings(uint8_t reg) {
          reg == cmd::REG_THRESHOLD_H;
 }
 
+bool isLocalRefusal(Err code) {
+  return code == Err::INVALID_CONFIG || code == Err::INVALID_PARAM ||
+         code == Err::BUSY || code == Err::OFFLINE;
+}
+
+bool writeMayHaveReachedDevice(Err code) {
+  // An address NACK counts against health, but no data was delivered.
+  return !isLocalRefusal(code) && code != Err::I2C_NACK_ADDR;
+}
+
 static constexpr uint8_t RESULT_EXPONENT_MAX = 8U;
 static constexpr uint32_t RESULT_MANTISSA_MAX = 0x000FFFFFU;
 static constexpr uint8_t THRESHOLD_SHIFT_BASE = 8U;
@@ -942,31 +952,11 @@ Status OPT4001::readSampleSlot(uint8_t slot, Sample& out) {
   }
 
   if (slot == 0U) {
-    bool ready = false;
-    Status readySt = _refreshReadinessEvidence(ready);
-    if (!readySt.ok()) {
-      return readySt;
-    }
-    if (!ready) {
-      return Status::Error(Err::MEASUREMENT_NOT_READY, "Measurement not ready");
-    }
+    return readSample(out);
   }
 
   const uint8_t msbReg = static_cast<uint8_t>(cmd::REG_RESULT + (slot * 2U));
-  Status st = _readSampleAt(msbReg, out);
-  if (!st.ok() && st.code != Err::CRC_ERROR) {
-    return st;
-  }
-
-  if (slot == 0U) {
-    if (_sampleCounterIsDuplicate(out)) {
-      _clearReadinessEvidence();
-      return Status::Error(Err::MEASUREMENT_NOT_READY, "Measurement not ready");
-    }
-    _markFreshSampleConsumed(out);
-  }
-
-  return st;
+  return _readSampleAt(msbReg, out);
 }
 
 Status OPT4001::getLastSample(Sample& out) const {
@@ -1050,9 +1040,10 @@ Status OPT4001::readFreshBlocking(Sample& out, Mode mode, uint32_t timeoutMs) {
     return access;
   }
   if (_config.mode != Mode::CONTINUOUS) {
-    // A one-shot already in progress can be awaited by this caller.
     const Status st = startConversion(mode);
-    if (st.code != Err::IN_PROGRESS && st.code != Err::BUSY) {
+    // BUSY can also mean the adapter refused to start a conversion.
+    const bool alreadyPending = st.is(Err::BUSY) && _conversionStarted;
+    if (!st.inProgress() && !alreadyPending) {
       return st;
     }
   }
@@ -1105,30 +1096,9 @@ Status OPT4001::tryReadSample(Sample& out, bool& didRead) {
 }
 
 Status OPT4001::tryReadFreshSample(Sample& out, bool& didRead) {
-  didRead = false;
-  if (!_initialized) {
-    return Status::Error(Err::NOT_INITIALIZED, "Driver not initialized");
-  }
-
-  bool ready = false;
-  Status readySt = _refreshReadinessEvidence(ready);
-  if (!readySt.ok()) {
-    return readySt;
-  }
-
-  if (!ready) {
-    return Status::Ok();
-  }
-
-  Status st = readSample(out);
-  if (st.ok() || st.code == Err::CRC_ERROR) {
-    didRead = true;
-    return st;
-  }
-  if (st.code == Err::MEASUREMENT_NOT_READY) {
-    return Status::Ok();
-  }
-  return st;
+  const Status st = readSample(out);
+  didRead = st.ok() || st.is(Err::CRC_ERROR);
+  return st.is(Err::MEASUREMENT_NOT_READY) ? Status::Ok() : st;
 }
 
 Status OPT4001::tryReadLux(float& lux, bool& didRead) {
@@ -1817,10 +1787,7 @@ Status OPT4001::writeRegister16(uint8_t reg, uint16_t value) {
   if (st.ok() && reg == cmd::REG_FLAGS && value != 0U) {
     _clearReadinessEvidence();
   }
-  if (rawWriteCanDirtyCachedSettings(reg) &&
-      st.code != Err::INVALID_PARAM &&
-      st.code != Err::OFFLINE &&
-      st.code != Err::BUSY) {
+  if (rawWriteCanDirtyCachedSettings(reg) && writeMayHaveReachedDevice(st.code)) {
     if (st.ok()) {
       if (!_hardwareConfigDirty) {
         _hardwareConfigDirty = true;
@@ -1861,8 +1828,7 @@ Status OPT4001::_writeRegister16Tracked(uint8_t reg, uint16_t value) {
     static_cast<uint8_t>(value & 0xFF)
   };
   const Status st = _i2cWriteTracked(tx, sizeof(tx));
-  if (reg == cmd::REG_INT_CONFIGURATION && st.code != Err::BUSY &&
-      st.code != Err::OFFLINE) {
+  if (reg == cmd::REG_INT_CONFIGURATION && writeMayHaveReachedDevice(st.code)) {
     // A failed write may have reached hardware: fall back to single registers.
     _hwBurstEnabled = st.ok() && (value & cmd::MASK_I2C_BURST) != 0U;
   }
@@ -2311,23 +2277,11 @@ Status OPT4001::_i2cWriteReadTracked(const uint8_t* txBuf, size_t txLen,
   if (!access.ok()) {
     return access;
   }
-  Status st = _i2cWriteReadRaw(txBuf, txLen, rxBuf, rxLen);
-  if (st.code == Err::INVALID_CONFIG || st.code == Err::INVALID_PARAM) {
-    return st;
-  }
-  return _updateHealth(st);
+  return _updateHealth(_i2cWriteReadRaw(txBuf, txLen, rxBuf, rxLen));
 }
 
 Status OPT4001::_i2cWriteTracked(const uint8_t* buf, size_t len) {
-  const Status access = _checkTrackedAccess();
-  if (!access.ok()) {
-    return access;
-  }
-  Status st = _i2cWriteRaw(buf, len);
-  if (st.code == Err::INVALID_CONFIG || st.code == Err::INVALID_PARAM) {
-    return st;
-  }
-  return _updateHealth(st);
+  return _i2cWriteTrackedAddr(_config.i2cAddress, buf, len);
 }
 
 Status OPT4001::_i2cWriteTrackedAddr(uint8_t addr, const uint8_t* buf, size_t len) {
@@ -2335,12 +2289,9 @@ Status OPT4001::_i2cWriteTrackedAddr(uint8_t addr, const uint8_t* buf, size_t le
   if (!access.ok()) {
     return access;
   }
-  Status st = _i2cWriteRawAddr(addr, buf, len);
-  if (addr == cmd::GENERAL_CALL_ADDRESS) {
+  const Status st = _i2cWriteRawAddr(addr, buf, len);
+  if (addr == cmd::GENERAL_CALL_ADDRESS && writeMayHaveReachedDevice(st.code)) {
     _hwBurstEnabled = false;
-  }
-  if (st.code == Err::INVALID_CONFIG || st.code == Err::INVALID_PARAM) {
-    return st;
   }
   return _updateHealth(st);
 }
@@ -2453,10 +2404,7 @@ Status OPT4001::_decodeSampleRegisters(uint16_t resultReg, uint16_t lsbCrcReg,
 // ============================================================================
 
 Status OPT4001::_updateHealth(const Status& st) {
-  if (!_initialized) {
-    return st;
-  }
-  if (st.inProgress()) {
+  if (!_initialized || st.inProgress() || isLocalRefusal(st.code)) {
     return st;
   }
 
@@ -2527,10 +2475,7 @@ Status OPT4001::_writeThresholds(Threshold low, Threshold high) {
   const uint16_t lowRaw = _packThreshold(low);
   Status st = _writeRegister16Tracked(cmd::REG_THRESHOLD_L, lowRaw);
   if (!st.ok()) {
-    // An address NACK or local refusal cannot have delivered the new value.
-    const bool uncertain = st.code == Err::I2C_ERROR || st.code == Err::I2C_TIMEOUT ||
-                           st.code == Err::I2C_BUS || st.code == Err::I2C_NACK_DATA;
-    if (uncertain && lowRaw != _packThreshold(_config.lowThreshold)) {
+    if (writeMayHaveReachedDevice(st.code) && lowRaw != _packThreshold(_config.lowThreshold)) {
       _markHardwareConfigDirty(st);
     }
     return st;
