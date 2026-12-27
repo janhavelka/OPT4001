@@ -65,8 +65,11 @@ can still inspect hardware evidence, but cannot enforce conversion or retry
 gates. Repeated `conversionReady()` calls can therefore repeatedly consume
 clear-on-read FLAGS until a trusted sample counter exists. Provide `nowMs`, or
 establish and regularly advance the caller clock, to bound that polling. Blocking
-helpers require `Config::nowMs`. Their caller timeout is measured with unsigned
-elapsed milliseconds. A separate guard reports `INVALID_CONFIG` if the clock
+helpers require `Config::nowMs`. Each wait-loop observation subtracts the
+unsigned clock delta from the remaining budget or expires the wait before
+another probe. This covers the full range through `UINT32_MAX` even if a
+clock step skips the deadline. Successive observations must be less than
+2^32 ms apart. A separate guard reports `INVALID_CONFIG` if the clock
 does not advance within 1,000,000 consecutive loop observations. That guard is
 a broken-clock fail-safe, not a portable measure of elapsed time. The clock
 must meet this progress contract; a cooperative hook that blocks for a scheduler

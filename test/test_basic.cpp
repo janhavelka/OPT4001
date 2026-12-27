@@ -49,6 +49,8 @@ struct FakeBus {
   size_t readLengths[256]{};
   uint8_t readRegs[256]{};
   uint32_t slowClockCalls = 0;
+  uint32_t yieldCount = 0;
+  bool skipMaxByTwo = false;
   uint32_t shiftOnReadCall = 0;
   uint16_t shiftedLsbCrc = 0;
   uint32_t failWriteCall = 0;
@@ -1363,6 +1365,76 @@ void test_power_down_is_error_honest_and_end_keeps_legacy_attempt() {
   TEST_ASSERT_EQUAL_UINT32(endWriteBefore + 1U, bus.writeCalls);
   TEST_ASSERT_TRUE(dev.isBound());
   TEST_ASSERT_FALSE(dev.isInitialized());
+}
+
+static void advanceAcrossTimeout(void* user) {
+  FakeBus& bus = *static_cast<FakeBus*>(user);
+  if (++bus.yieldCount >= 9) {
+    TEST_FAIL_MESSAGE("Blocking wait missed the timeout across wrap");
+  }
+  if (bus.skipMaxByTwo) {
+    bus.nowMs += bus.yieldCount == 1 ? UINT32_MAX - 1U : 2U;
+  } else {
+    bus.nowMs += 1U << 30;
+  }
+}
+
+void test_blocking_timeout_expires_when_clock_skips_uint32_max() {
+  for (Mode mode : {Mode::CONTINUOUS, Mode::POWER_DOWN}) {
+    for (bool skipByTwo : {false, true}) {
+      FakeBus bus;
+      bus.autoCompleteConversions = false;
+      bus.skipMaxByTwo = skipByTwo;
+      Config cfg = makeConfig(bus);
+      cfg.mode = mode;
+      cfg.cooperativeYield = advanceAcrossTimeout;
+      OPT4001::OPT4001 dev;
+      TEST_ASSERT_TRUE(dev.begin(cfg).ok());
+      bus.nowMs += 110;  // Keep the continuous gate open even at start - 2 ms.
+      const uint32_t reads = bus.readCalls;
+      const uint32_t writes = bus.writeCalls;
+      const uint32_t start = bus.nowMs;
+      Sample sample;
+      TEST_ASSERT_TRUE(dev.readFreshBlocking(sample, UINT32_MAX).is(Err::TIMEOUT));
+      TEST_ASSERT_EQUAL_UINT32(start, bus.nowMs);
+      TEST_ASSERT_EQUAL_UINT32(skipByTwo ? 2 : 4, bus.yieldCount);
+      if (mode == Mode::CONTINUOUS) {
+        TEST_ASSERT_EQUAL_UINT32(reads + (skipByTwo ? 2 : 4), bus.readCalls);
+        TEST_ASSERT_EQUAL_UINT32(writes, bus.writeCalls);
+      } else {
+        TEST_ASSERT_EQUAL_UINT32(writes + 1, bus.writeCalls);
+        TEST_ASSERT_TRUE(dev._conversionStarted && dev._pendingMode == Mode::ONE_SHOT);
+      }
+      TEST_ASSERT_FALSE(dev.hasSample());
+      TEST_ASSERT_EQUAL_UINT32(0, dev.totalFailures());
+    }
+  }
+}
+
+void test_blocking_zero_and_short_timeouts_across_wrap() {
+  for (Mode mode : {Mode::CONTINUOUS, Mode::POWER_DOWN}) {
+    FakeBus bus;
+    bus.nowMs = UINT32_MAX - 1U;
+    bus.autoCompleteConversions = false;
+    Config cfg = makeConfig(bus);
+    cfg.mode = mode;
+    cfg.cooperativeYield = fakeAdvancingYield;
+    OPT4001::OPT4001 dev;
+    TEST_ASSERT_TRUE(dev.begin(cfg).ok());
+    const uint32_t reads = bus.readCalls;
+    const uint32_t writes = bus.writeCalls;
+    Sample sample;
+    TEST_ASSERT_TRUE(dev.readFreshBlocking(sample, 0).is(Err::TIMEOUT));
+    TEST_ASSERT_EQUAL_UINT32(UINT32_MAX - 1U, bus.nowMs);
+    TEST_ASSERT_TRUE(dev.readFreshBlocking(sample, 3).is(Err::TIMEOUT));
+    TEST_ASSERT_EQUAL_UINT32(1, bus.nowMs);
+    TEST_ASSERT_EQUAL_UINT32(reads, bus.readCalls);
+    TEST_ASSERT_EQUAL_UINT32(writes + (mode == Mode::POWER_DOWN ? 1 : 0), bus.writeCalls);
+    bus.nowMs += 110;
+    seedSample(bus, cmd::REG_RESULT, 0, 100, 1);
+    markConversionReady(bus);
+    TEST_ASSERT_TRUE(dev.readSample(sample).ok());
+  }
 }
 
 void test_blocking_reads_accept_full_uint32_timeout_range() {
@@ -5419,6 +5491,8 @@ int main() {
   RUN_TEST(test_start_conversion_wraparound_reaches_ready);
   RUN_TEST(test_read_blocking_rejects_stalled_clock);
   RUN_TEST(test_blocking_reads_accept_full_uint32_timeout_range);
+  RUN_TEST(test_blocking_timeout_expires_when_clock_skips_uint32_max);
+  RUN_TEST(test_blocking_zero_and_short_timeouts_across_wrap);
   RUN_TEST(test_read_sample_decodes_lux_and_crc);
   RUN_TEST(test_raw_lux_vectors_use_64_bit_intermediates);
   RUN_TEST(test_raw_lux_rejects_invalid_result_fields_without_shift_ub);

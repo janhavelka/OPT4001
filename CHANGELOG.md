@@ -175,6 +175,8 @@ represent published releases.
 
 ### Fixed
 
+- Blocking reads expire across clock wrap even when a clock step skips
+  the maximum `uint32_t` timeout.
 - Power-down, same-device configuration changes and failed recovery preserve
   duplicate detection even if a previous conversion left its ready flag set.
 - Synchronous fresh reads report offline or poll ownership errors before

@@ -1057,12 +1057,18 @@ Status OPT4001::readFreshBlocking(Sample& out, Mode mode, uint32_t timeoutMs) {
     }
   }
 
-  const uint32_t startMs = _nowMs();
-  uint32_t lastMs = startMs;
+  uint32_t lastMs = _nowMs();
+  uint32_t remainingMs = timeoutMs;
   uint32_t stalled = 0;
-  while (static_cast<uint32_t>(_nowMs() - startMs) < timeoutMs) {
+  while (remainingMs != 0U) {
     const uint32_t nowMs = _nowMs();
-    if (nowMs != lastMs) {
+    // A single elapsed-from-start value can wrap past UINT32_MAX between polls.
+    const uint32_t deltaMs = nowMs - lastMs;
+    if (deltaMs >= remainingMs) {
+      break;
+    }
+    if (deltaMs != 0U) {
+      remainingMs -= deltaMs;
       lastMs = nowMs;
       stalled = 0;
     } else if (++stalled >= CLOCK_STALL_ITERATIONS) {

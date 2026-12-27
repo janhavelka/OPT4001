@@ -462,6 +462,8 @@ public:
   /// still populated. A timeout does not cancel an in-flight hardware one-shot;
   /// later readiness polling may still consume that conversion.
   /// @pre `Config::nowMs` must be configured, monotonic, and non-blocking.
+  /// Consecutive wait-loop observations must be less than 2^32 ms apart.
+  /// The full uint32_t timeout range is supported across clock wrap.
   /// It must advance within 1,000,000 consecutive unchanged-clock loop
   /// iterations, otherwise INVALID_CONFIG is returned. This fail-safe cannot
   /// distinguish a stopped clock from a slower-than-contracted clock.

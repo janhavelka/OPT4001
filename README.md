@@ -252,8 +252,9 @@ changes and failed recovery preserve the trusted counter. A new binding,
 device reset or successful `recover()` starts a new sequence.
 
 `Config::nowMs` is the authoritative clock when supplied. Otherwise `tick()` and
-`poll()` update the driver's caller clock. Blocking helpers require a progressing
-clock hook and return `INVALID_CONFIG` if the stalled-clock guard trips. Poll
+`poll()` update the driver's caller clock. Blocking helpers accept timeouts
+through `UINT32_MAX` ms across clock wrap. They require a progressing clock
+hook and return `INVALID_CONFIG` if the stalled-clock guard trips. Poll
 read jobs also have a finite deadline; see the [timing contract](docs/integration/driver-contracts.md#clock-and-waits).
 Before the first clock observation, synchronous readiness checks cannot throttle
 clear-on-read FLAGS polling. Supply time before synchronous work when poll
