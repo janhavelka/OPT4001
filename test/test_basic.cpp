@@ -9,12 +9,7 @@
 #include <type_traits>
 #include <initializer_list>
 
-#include "Arduino.h"
-#include "Wire.h"
 #include "../examples/common/CliLineBuffer.h"
-
-SerialClass Serial;
-TwoWire Wire;
 
 #define private public
 #include "OPT4001/OPT4001.h"
@@ -777,6 +772,10 @@ void test_get_settings_is_cache_only_without_bus_io() {
   cfg.verifyCrc = false;
   TEST_ASSERT_TRUE(dev.begin(cfg).ok());
 
+  seedSample(bus, cmd::REG_RESULT, 2, 0x34567, 3, true);
+  Sample sample;
+  TEST_ASSERT_TRUE(dev.readLatestSample(sample).ok());
+
   const uint32_t readsBefore = bus.readCalls;
   const uint32_t writesBefore = bus.writeCalls;
   bus.readStatus = Status::Error(Err::I2C_TIMEOUT, "blocked read", -50);
@@ -793,6 +792,11 @@ void test_get_settings_is_cache_only_without_bus_io() {
   TEST_ASSERT_EQUAL_HEX8(cmd::I2C_ADDR_DEFAULT, snap.i2cAddress);
   TEST_ASSERT_TRUE(snap.quickWake);
   TEST_ASSERT_FALSE(snap.verifyCrc);
+  TEST_ASSERT_TRUE(snap.hasSample);
+  TEST_ASSERT_TRUE(snap.lastSampleValid);
+  TEST_ASSERT_EQUAL_UINT8(sample.counter, snap.lastCounter);
+  TEST_ASSERT_EQUAL_UINT32(sample.adcCodes, snap.lastAdcCodes);
+  TEST_ASSERT_EQUAL_FLOAT(sample.lux, snap.lastLux);
   TEST_ASSERT_FALSE(snap.hardwareConfigDirty);
   TEST_ASSERT_TRUE(snap.hardwareConfigDirtyError.ok());
 }
@@ -2033,7 +2037,8 @@ static void assertFreshReadsRejected(OPT4001::OPT4001& dev, FakeBus& bus, Err er
   const uint32_t successes = dev.totalSuccess(), failures = dev.totalFailures();
   const auto job = dev._pollJob;
   const auto step = dev._pollStep;
-  const bool readyBefore = dev._conversionReady, available = dev._sampleAvailable;
+  SettingsSnapshot before;
+  TEST_ASSERT_TRUE(dev.getSettings(before).ok());
   const bool hadSample = dev.hasSample();
   const uint32_t timestamp = dev.sampleTimestampMs();
   Sample sample;
@@ -2073,8 +2078,10 @@ static void assertFreshReadsRejected(OPT4001::OPT4001& dev, FakeBus& bus, Err er
   TEST_ASSERT_EQUAL_UINT32(successes, dev.totalSuccess());
   TEST_ASSERT_EQUAL_UINT32(failures, dev.totalFailures());
   TEST_ASSERT_TRUE(dev._pollJob == job && dev._pollStep == step);
-  TEST_ASSERT_EQUAL(readyBefore, dev._conversionReady);
-  TEST_ASSERT_EQUAL(available, dev._sampleAvailable);
+  SettingsSnapshot after;
+  TEST_ASSERT_TRUE(dev.getSettings(after).ok());
+  TEST_ASSERT_EQUAL(before.conversionReady, after.conversionReady);
+  TEST_ASSERT_EQUAL(before.sampleAvailable, after.sampleAvailable);
   TEST_ASSERT_EQUAL(hadSample, dev.hasSample());
   TEST_ASSERT_EQUAL_UINT32(timestamp, dev.sampleTimestampMs());
 }
@@ -2734,35 +2741,32 @@ void test_generic_raw_flags_access_synchronizes_readiness_without_dirtying_confi
   OPT4001::OPT4001 dev;
   TEST_ASSERT_TRUE(dev.begin(makeConfig(bus)).ok());
 
+  SettingsSnapshot snap;
   bus.registers[cmd::REG_FLAGS] = cmd::MASK_CONVERSION_READY_FLAG;
-  dev._sampleAvailable = true;
-  dev._conversionReady = true;
   uint16_t raw = 0;
   TEST_ASSERT_TRUE(dev.readRegister16(cmd::REG_FLAGS, raw).ok());
   TEST_ASSERT_EQUAL_HEX16(cmd::MASK_CONVERSION_READY_FLAG, raw);
-  TEST_ASSERT_TRUE(dev._sampleAvailable);
-  TEST_ASSERT_TRUE(dev._conversionReady);
+  TEST_ASSERT_TRUE(dev.getSettings(snap).ok());
+  TEST_ASSERT_TRUE(snap.sampleAvailable);
+  TEST_ASSERT_TRUE(snap.conversionReady);
 
-  bus.registers[cmd::REG_FLAGS] = cmd::MASK_CONVERSION_READY_FLAG;
-  dev._sampleAvailable = true;
-  dev._conversionReady = true;
-  uint8_t bytes[2] = {};
-  TEST_ASSERT_TRUE(dev.readRegisters(cmd::REG_FLAGS, bytes, sizeof(bytes)).ok());
-  TEST_ASSERT_TRUE(dev._sampleAvailable);
-  TEST_ASSERT_TRUE(dev._conversionReady);
-
-  dev._sampleAvailable = true;
-  dev._conversionReady = true;
   TEST_ASSERT_TRUE(dev.writeRegister16(cmd::REG_FLAGS, 0x0001).ok());
-  TEST_ASSERT_FALSE(dev._sampleAvailable);
-  TEST_ASSERT_FALSE(dev._conversionReady);
+  TEST_ASSERT_TRUE(dev.getSettings(snap).ok());
+  TEST_ASSERT_FALSE(snap.sampleAvailable);
+  TEST_ASSERT_FALSE(snap.conversionReady);
   TEST_ASSERT_FALSE(dev.hardwareConfigDirty());
 
-  dev._sampleAvailable = true;
-  dev._conversionReady = true;
+  bus.registers[cmd::REG_FLAGS] = cmd::MASK_CONVERSION_READY_FLAG;
+  uint8_t bytes[2] = {};
+  TEST_ASSERT_TRUE(dev.readRegisters(cmd::REG_FLAGS, bytes, sizeof(bytes)).ok());
+  TEST_ASSERT_TRUE(dev.getSettings(snap).ok());
+  TEST_ASSERT_TRUE(snap.sampleAvailable);
+  TEST_ASSERT_TRUE(snap.conversionReady);
+
   TEST_ASSERT_TRUE(dev.writeRegister16(cmd::REG_FLAGS, 0x0000).ok());
-  TEST_ASSERT_TRUE(dev._sampleAvailable);
-  TEST_ASSERT_TRUE(dev._conversionReady);
+  TEST_ASSERT_TRUE(dev.getSettings(snap).ok());
+  TEST_ASSERT_TRUE(snap.sampleAvailable);
+  TEST_ASSERT_TRUE(snap.conversionReady);
   TEST_ASSERT_FALSE(dev.hardwareConfigDirty());
 }
 
@@ -2840,11 +2844,7 @@ void test_fifo_shadow_slots_do_not_require_fresh_evidence() {
 }
 
 void test_int_hint_authorises_early_counter_probe_before_gate() {
-  // Coverage: the INT hint at _refreshReadinessEvidence() was mutation-dead --
-  // every existing INT test ran with _lastFreshCounterValid == false, so the
-  // left conjunct short-circuited and the hint was never evaluated. INT must be
-  // able to authorise the harmless counter probe BEFORE the conversion gate,
-  // while never being sufficient evidence on its own.
+  // INT may authorise an early counter probe. The counter must still change.
   FakeBus bus;
   OPT4001::OPT4001 dev;
   Config cfg = makeConfig(bus);
@@ -2883,11 +2883,8 @@ void test_int_hint_authorises_early_counter_probe_before_gate() {
 }
 
 void test_crc_invalid_duplicate_counter_is_not_vetoed() {
-  // Coverage: the `crcValid &&` operands guarding the counter veto were
-  // mutation-dead. Reaching the veto needs readiness that did NOT come from the
-  // counter probe (which would already have rejected a duplicate upstream), so
-  // latch it through an explicit readFlags() and then present a corrupted frame
-  // whose untrusted counter equals the trusted baseline.
+  // Latch readiness through readFlags() so a duplicate reaches the frame
+  // check without first being rejected by the counter probe.
   for (uint8_t method = 0; method < 6U; ++method) {
     for (uint8_t verify = 0; verify < 2U; ++verify) {
       FakeBus bus;
@@ -5100,8 +5097,10 @@ void test_corrupt_exponent_fresh_reads_consume_readiness() {
         }
         TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(Err::CRC_ERROR),
                                 static_cast<uint8_t>(st.code));
-        TEST_ASSERT_FALSE(dev._sampleAvailable);
-        TEST_ASSERT_FALSE(dev._conversionReady);
+        SettingsSnapshot snap;
+        TEST_ASSERT_TRUE(dev.getSettings(snap).ok());
+        TEST_ASSERT_FALSE(snap.sampleAvailable);
+        TEST_ASSERT_FALSE(snap.conversionReady);
         TEST_ASSERT_TRUE(dev._lastFreshCounterValid);
         TEST_ASSERT_EQUAL_UINT8(1U, dev._lastFreshCounter);
         TEST_ASSERT_TRUE(dev.getLastSample(sample).ok());
@@ -5322,10 +5321,7 @@ void test_online_and_interrupt_latch_contracts() {
 }
 
 void test_counter_proven_readiness_releases_one_shot_ownership() {
-  // Regression: the FLAGS evidence path released one-shot ownership while the
-  // counter path did not, and once a counter baseline exists the counter path is
-  // the only one reached. A completed one-shot then stayed "in progress" and
-  // startConversion() refused to retrigger for a whole read timeout.
+  // A changed counter must release one-shot ownership just as FLAGS does.
   FakeBus bus;
   OPT4001::OPT4001 dev;
   Config cfg = makeConfig(bus);

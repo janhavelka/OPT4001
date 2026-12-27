@@ -3,7 +3,6 @@
 #include <Arduino.h>
 
 #include "CliLineBuffer.h"
-#include "Log.h"
 
 namespace cli_shell {
 

@@ -5,7 +5,6 @@
 #include <Arduino.h>
 #include <cerrno>
 #include <cctype>
-#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <freertos/FreeRTOS.h>
@@ -15,7 +14,6 @@
 #include "examples/common/BusDiag.h"
 #include "examples/common/HealthDiag.h"
 #include "examples/common/HealthView.h"
-#include "examples/common/I2cScanner.h"
 #include "examples/common/I2cTransport.h"
 #include "examples/common/CliStyle.h"
 #include "examples/common/CliShell.h"
@@ -79,17 +77,12 @@ struct StressState {
   uint32_t warn = 0;
   uint32_t fail = 0;
   uint32_t startMs = 0;
-  uint8_t operation = 0;
   StressPhase phase = StressPhase::START;
 };
 
 StressState stressState;
 
 void printScale();
-void printWatchState();
-void finishWatch(bool cancelled);
-void serviceStress();
-void startStressSession(uint32_t count, bool mixed);
 void finishStress(bool cancelled);
 
 const char* modeToStr(OPT4001::Mode mode) {
@@ -173,13 +166,6 @@ const char* intConfigBehaviorToStr(OPT4001::IntConfig config) {
     default:
       return "invalid / reserved";
   }
-}
-
-const char* stateColor(OPT4001::DriverState state, bool online, uint8_t consecutiveFailures) {
-  if (state == OPT4001::DriverState::UNINIT) {
-    return LOG_COLOR_YELLOW;
-  }
-  return LOG_COLOR_STATE(online, consecutiveFailures);
 }
 
 const char* goodIfZeroColor(uint32_t value) {
@@ -353,14 +339,6 @@ bool sampleStatusWarn(const OPT4001::Status& st) {
   return st.code == OPT4001::Err::CRC_ERROR;
 }
 
-uint32_t stressProgressStep(uint32_t total) {
-  if (total == 0U) {
-    return 0U;
-  }
-  const uint32_t step = total / STRESS_PROGRESS_UPDATES;
-  return (step == 0U) ? 1U : step;
-}
-
 void printStressProgress(uint32_t completed,
                          uint32_t total,
                          uint32_t okCount,
@@ -370,8 +348,8 @@ void printStressProgress(uint32_t completed,
     return;
   }
 
-  const uint32_t step = stressProgressStep(total);
-  if (step == 0U || (completed != total && (completed % step) != 0U)) {
+  const uint32_t step = total / STRESS_PROGRESS_UPDATES;
+  if (step > 1U && completed != total && (completed % step) != 0U) {
     return;
   }
 
@@ -399,7 +377,7 @@ OPT4001::Config makeDefaultConfig() {
   cfg.i2cWriteRead = transport::wireWriteRead;
   cfg.i2cUser = &Wire;
   cfg.nowMs = [](void*) -> uint32_t { return static_cast<uint32_t>(millis()); };
-  // Block for one scheduler tick so lower-priority tasks (including IDLE) run.
+  // Give lower-priority tasks (including IDLE) a chance to run.
   cfg.cooperativeYield = [](void*) { vTaskDelay(1); };
   cfg.i2cAddress = OPT4001::cmd::I2C_ADDR_DEFAULT;
   cfg.i2cTimeoutMs = board::I2C_TIMEOUT_MS;
@@ -507,7 +485,7 @@ void printDriverHealth() {
 
   Serial.println("=== Driver Health ===");
   Serial.printf("  State: %s%s%s\n",
-                stateColor(st, online, device.consecutiveFailures()),
+                health_view::stateColor(st, online, device.consecutiveFailures()),
                 OPT4001::driverStateName(st),
                 LOG_COLOR_RESET);
   Serial.printf("  Online: %s%s%s\n",
@@ -925,7 +903,7 @@ void printSnapshot() {
   Serial.printf("  Bound: %s\n", log_bool_str(snap.bound));
   Serial.printf("  Initialized: %s\n", log_bool_str(snap.initialized));
   Serial.printf("  State: %s%s%s\n",
-                stateColor(snap.state, online, 0),
+                health_view::stateColor(snap.state, online, 0),
                 OPT4001::driverStateName(snap.state),
                 LOG_COLOR_RESET);
   Serial.printf("  Package / address: %s / 0x%02X\n",
@@ -1456,21 +1434,18 @@ void serviceStress() {
     return;
   }
 
-  stressState.operation = stressState.mixed
-                              ? static_cast<uint8_t>(stressState.completed % 8U)
-                              : 0U;
-  if (stressState.operation <= 2U) {
+  const uint32_t operation = stressState.mixed ? stressState.completed % 8U : 0U;
+  if (operation <= 2U) {
     OPT4001::Status st = device.startConversion(OPT4001::Mode::ONE_SHOT);
     if (!conversionStartAccepted(st)) {
       recordStressStatus(st);
       return;
     }
-    if (stressState.operation == 2U) {
+    if (operation == 2U) {
       stressState.phase = StressPhase::READY;
       return;
     }
-    st = stressState.operation == 1U ? device.startReadBurst()
-                                     : device.startReadSample();
+    st = operation == 1U ? device.startReadBurst() : device.startReadSample();
     if (!st.inProgress()) {
       recordStressStatus(st);
       return;
@@ -1480,7 +1455,7 @@ void serviceStress() {
   }
 
   OPT4001::Status st = OPT4001::Status::Ok();
-  switch (stressState.operation) {
+  switch (operation) {
     case 3: { OPT4001::ConfigurationInfo info{}; st = device.readConfiguration(info); break; }
     case 4: { OPT4001::IntConfigurationInfo info{}; st = device.readIntConfiguration(info); break; }
     case 5: { OPT4001::DeviceIdInfo info{}; st = device.readDeviceId(info); break; }

@@ -14,7 +14,7 @@ namespace OPT4001 {
 
 /// Driver state for health monitoring.
 enum class DriverState : uint8_t {
-  UNINIT,   ///< begin() has not succeeded or end() was called.
+  UNINIT,   ///< No active device, including a pending attach.
   READY,    ///< Driver is initialized and has no consecutive I2C failures.
   DEGRADED, ///< Driver is initialized with failures below the offline threshold.
   OFFLINE   ///< Consecutive I2C failures reached the configured threshold.
@@ -152,7 +152,7 @@ struct SettingsSnapshot {
   bool burstMode = true;
   Threshold lowThreshold{};
   Threshold highThreshold{0x0B, 0x0FFF};
-  bool sampleAvailable = false;
+  bool sampleAvailable = false;  ///< Same readiness evidence as conversionReady.
   bool hasSample = false;
   bool lastSampleValid = false;
   bool conversionStarted = false;
@@ -183,14 +183,11 @@ struct SettingsSnapshot {
 /// I2C transport with external serialization. Transport callbacks must not
 /// re-enter the same driver instance.
 ///
-/// Public methods that perform normal tracked I2C require a completed `begin()`
-/// or `startAttach()` unless explicitly documented otherwise. They return
-/// `Err::NOT_INITIALIZED` without
-/// touching the bus when the driver is `UNINIT`. When health state is `OFFLINE`,
-/// normal public I2C APIs return `Err::OFFLINE` without bus access. The explicit
-/// exceptions that still touch the bus while `OFFLINE` are `probe()`,
-/// `recover()`, `softReset()`, `resetAndReapply()`, `startResetAndReapply()`,
-/// and `poll()` while it drives that reset job.
+/// Normal tracked I2C requires successful begin() or completion of the
+/// attach job. In UNINIT these operations return Err::NOT_INITIALIZED.
+/// In OFFLINE they return Err::OFFLINE without bus access. Explicit probe(),
+/// recover(), softReset() and resetAndReapply() can still use the bus.
+/// startResetAndReapply() schedules the reset, and poll() performs the I2C.
 class OPT4001 {
 public:
   OPT4001() = default;
@@ -218,8 +215,8 @@ public:
   /// earlier writes reached hardware, `hardwareConfigDirty()` may be set even
   /// though the driver remains `UNINIT`; retry with a caller-owned corrected
   /// config after the bus is healthy. Validation failure resets the previous
-  /// binding as documented by bind(). Normal public I2C APIs stay
-  /// guarded and return `NOT_INITIALIZED` until `begin()` succeeds.
+  /// binding as documented by bind(). Normal tracked I2C remains unavailable
+  /// until initialization succeeds.
   Status begin(const Config& config);
   /// Advance conversion timing/poll state. Elapsed time is only a poll gate;
   /// readiness is reported only after hardware evidence is observed. After the
@@ -408,12 +405,7 @@ public:
   /// readLatestSample() is available when duplicate acceptance is intentional.
   /// Resolving the initial ready flag consumes clear-on-read threshold flags.
   Status readSample(Sample& out);
-  /// Read newest RESULT plus FIFO0/FIFO1/FIFO2. Slot order is newest/current
-  /// output register, then prior FIFO shadows in hardware order. Every slot is
-  /// decoded; if any slot has an invalid exponent or fails enabled CRC
-  /// verification, all decoded fields remain populated and the aggregate
-  /// status is `CRC_ERROR`.
-  /// Read a fresh four-sample history frame ordered newest to oldest.
+  /// Read a fresh four-sample history frame in RESULT, FIFO0, FIFO1, FIFO2 order.
   ///
   /// The returned status is aggregate. `OK` means all decoded slots satisfied
   /// the selected CRC policy and exponent bounds. `CRC_ERROR` means at least one
@@ -599,24 +591,25 @@ public:
 
   // === Raw Register Access ===
   /// Read a contiguous byte window from public 16-bit registers.
-  /// Requires `begin()`. Blocks spanning reserved register gaps are rejected
-  /// before I2C. Returns `OFFLINE` without I2C while `OFFLINE`. Blocks including
-  /// FLAGS register 0x0C clear that register's latched view. With burst mode
+  /// Requires initialization via begin() or completed attach. Rejects blocks
+  /// spanning reserved register gaps before I2C. Returns `OFFLINE` without
+  /// I2C while `OFFLINE`. Reads spanning FLAGS register 0x0C clear its
+  /// latched view. With burst mode
   /// disabled, one bounded two-byte transaction is used per register instead
   /// of relying on hardware pointer auto-increment.
   /// Full FLAGS words capture readiness set-only. An odd burst read ending at
   /// the FLAGS high byte cannot capture the unread low-byte ready bit. Full
   /// INT_CONFIGURATION words also refresh the observed burst framing bit.
   Status readRegisters(uint8_t startReg, uint8_t* buf, size_t len);
-  /// Read one public 16-bit register. Requires `begin()`; returns
+  /// Read one public 16-bit register. Requires initialization. Returns
   /// `NOT_INITIALIZED` without I2C while `UNINIT`. Reserved addresses are
   /// rejected before I2C. Returns `OFFLINE` without I2C while `OFFLINE`.
   Status readRegister16(uint8_t reg, uint16_t& value);
-  /// Write one public 16-bit register. Requires `begin()`; returns
+  /// Write one public 16-bit register. Requires initialization. Returns
   /// `NOT_INITIALIZED` without I2C while `UNINIT`. Reserved addresses are
   /// rejected before I2C. Returns `OFFLINE` without I2C while `OFFLINE`. Raw
   /// writes can make cached settings dirty; use typed setters or recover after
-  /// diagnostic writes that change configuration, INT, threshold, or FLAGS state.
+  /// diagnostic writes that change configuration, INT settings or thresholds.
   Status writeRegister16(uint8_t reg, uint16_t value);
   Status readRegister(uint8_t reg, uint16_t& value) { return readRegister16(reg, value); }
   Status writeRegister(uint8_t reg, uint16_t value) { return writeRegister16(reg, value); }
@@ -731,6 +724,7 @@ private:
   Status _writeThresholds(Threshold low, Threshold high);
   Status _applyConfig();
   Status _applyConfig(const Threshold& low, const Threshold& high);
+  Status _startReadJob(PollJob job);
   Status _pollReadJob(uint32_t nowMs, uint8_t& remainingInstructions);
   Status _pollConfigJob(uint32_t nowMs, uint8_t& remainingInstructions);
   Status _pollResetAndReapplyJob(uint32_t nowMs, uint8_t& remainingInstructions);
@@ -738,7 +732,6 @@ private:
   Status _pollInProgressStatus(const char* message) const;
   bool _pollReadGateElapsed(uint32_t nowMs) const;
   uint32_t _pollContinuousGateMs() const;
-  bool _shouldProbeCounterForFreshness(uint32_t nowMs) const;
   uint32_t _readTimeoutMs() const;
   bool _readinessRetryElapsed(uint32_t nowMs) const;
   void _armReadinessRetry(uint32_t nowMs);
@@ -753,7 +746,6 @@ private:
   void _clearRuntimeState();
   void _clearMeasurementState();
   void _cacheSampleAt(const Sample& sample, uint32_t nowMs);
-  void _cacheSample(const Sample& sample);
   void _markFreshSampleConsumedAt(const Sample& sample, uint32_t nowMs);
   uint16_t _buildConfigurationRegister(Mode mode) const;
   uint16_t _buildConfigurationRegister(const Config& config, Mode mode) const;
@@ -796,7 +788,6 @@ private:
   uint32_t _totalSuccess = 0;
 
   // === Conversion State ===
-  bool _sampleAvailable = false;
   bool _lastSampleValid = false;
   bool _conversionStarted = false;
   bool _conversionReady = false;
@@ -810,9 +801,6 @@ private:
   Mode _pendingMode = Mode::POWER_DOWN;
   bool _lastFreshCounterValid = false;
   uint8_t _lastFreshCounter = 0;
-  uint8_t _lastCounter = 0;
-  uint32_t _lastAdcCodes = 0;
-  float _lastLux = 0.0f;
 
   // === Poll-chunked Job State ===
   PollJob _pollJob = PollJob::NONE;

@@ -17,11 +17,6 @@ public:
   FixedText() = default;
   FixedText(const char* text) { assign(text); }
 
-  FixedText& operator=(const char* text) {
-    assign(text);
-    return *this;
-  }
-
   const char* c_str() const { return _data; }
   size_t length() const { return _length; }
 

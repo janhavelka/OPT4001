@@ -40,14 +40,10 @@ def run(command: list[str], cwd: Path) -> subprocess.CompletedProcess[str]:
     )
 
 
-def ensure_platformio() -> bool:
-    result = run([*platformio_command(), "--version"], ROOT)
-    return result.returncode == 0
-
-
 def main() -> int:
-    if not ensure_platformio():
-        return fail("PlatformIO is not available through the active Python")
+    result = run([*platformio_command(), "--version"], ROOT)
+    if result.returncode:
+        return fail("PlatformIO version check failed", result.stdout + result.stderr)
 
     with tempfile.TemporaryDirectory(prefix="opt4001-clean-consumer-") as temp_name:
         temp = Path(temp_name)

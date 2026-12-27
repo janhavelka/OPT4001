@@ -67,7 +67,6 @@ struct StressState {
   uint32_t warn = 0;
   uint32_t fail = 0;
   uint32_t startMs = 0;
-  uint8_t operation = 0;
   StressPhase phase = StressPhase::START;
 };
 
@@ -651,21 +650,18 @@ void serviceStress() {
     return;
   }
 
-  stressState.operation = stressState.mixed
-                              ? static_cast<uint8_t>(stressState.completed % 8U)
-                              : 0U;
-  if (stressState.operation <= 2U) {
+  const uint32_t operation = stressState.mixed ? stressState.completed % 8U : 0U;
+  if (operation <= 2U) {
     OPT4001::Status st = device.startConversion(OPT4001::Mode::ONE_SHOT);
     if (!conversionStartAccepted(st)) {
       recordStressStatus(st);
       return;
     }
-    if (stressState.operation == 2U) {
+    if (operation == 2U) {
       stressState.phase = StressPhase::READY;
       return;
     }
-    st = stressState.operation == 1U ? device.startReadBurst()
-                                     : device.startReadSample();
+    st = operation == 1U ? device.startReadBurst() : device.startReadSample();
     if (!st.inProgress()) {
       recordStressStatus(st);
       return;
@@ -675,7 +671,7 @@ void serviceStress() {
   }
 
   OPT4001::Status st = OPT4001::Status::Ok();
-  switch (stressState.operation) {
+  switch (operation) {
     case 3: { OPT4001::ConfigurationInfo info{}; st = device.readConfiguration(info); break; }
     case 4: { OPT4001::IntConfigurationInfo info{}; st = device.readIntConfiguration(info); break; }
     case 5: { OPT4001::DeviceIdInfo info{}; st = device.readDeviceId(info); break; }

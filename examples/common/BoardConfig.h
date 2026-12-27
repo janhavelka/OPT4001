@@ -19,7 +19,6 @@ static constexpr int I2C_SDA = 8;
 static constexpr int I2C_SCL = 9;
 static constexpr uint32_t I2C_FREQ_HZ = 400000;
 static constexpr uint16_t I2C_TIMEOUT_MS = 50;
-static constexpr int LED = 48;
 
 /// Optional INT pin from the SOT-5X3 package. Set to -1 to disable.
 static constexpr int INT_PIN = -1;

@@ -9,23 +9,23 @@ namespace OPT4001 {
 /// Error codes for all OPT4001 operations.
 enum class Err : uint8_t {
   OK = 0,                ///< Operation successful.
-  NOT_INITIALIZED,       ///< begin() not called.
+  NOT_INITIALIZED,       ///< Driver has no active initialized device.
   INVALID_CONFIG,        ///< Invalid configuration parameter.
   I2C_ERROR,             ///< I2C communication failure.
   TIMEOUT,               ///< Operation timed out.
   INVALID_PARAM,         ///< Invalid parameter value.
   DEVICE_NOT_FOUND,      ///< OPT4001 did not respond on the bus.
   DEVICE_ID_MISMATCH,    ///< Device ID register did not match OPT4001.
-  CRC_ERROR,             ///< Sample CRC verification failed.
+  CRC_ERROR,             ///< Enabled CRC check failed or sample exponent is invalid.
   MEASUREMENT_NOT_READY, ///< No fresh measurement is ready yet.
   CONVERSION_NOT_READY = MEASUREMENT_NOT_READY, ///< Cross-library alias.
-  BUSY,                  ///< Device is busy with an in-flight conversion.
-  IN_PROGRESS,           ///< Operation scheduled; call tick() or poll readiness.
+  BUSY,                  ///< Conversion, job or adapter currently prevents this operation.
+  IN_PROGRESS,           ///< Operation started or pending. Service it with tick() or poll().
   I2C_NACK_ADDR,         ///< I2C address phase was not acknowledged.
   I2C_NACK_DATA,         ///< I2C data phase was not acknowledged.
   I2C_TIMEOUT,           ///< I2C transaction timed out.
   I2C_BUS,               ///< I2C bus or arbitration error.
-  OFFLINE,               ///< Driver health is latched offline until recovery.
+  OFFLINE,               ///< Driver health is latched offline or the adapter refused access.
   NOT_BOUND,             ///< No validated transport/configuration is bound.
   CANCELLED              ///< Poll-chunked operation was cancelled by the caller.
 };
@@ -63,7 +63,7 @@ constexpr const char* errorName(Err err) {
 /// @return Static storage; invalid enum values return `"UNKNOWN"`.
 constexpr const char* toString(Err err) { return errorName(err); }
 
-/// Status structure returned by all fallible operations.
+/// Operation result with a stable error code and optional diagnostic detail.
 struct Status {
   Err code = Err::OK;
   int32_t detail = 0;    ///< Implementation-specific detail code.
