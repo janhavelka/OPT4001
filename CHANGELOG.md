@@ -175,6 +175,10 @@ represent published releases.
 
 ### Fixed
 
+- Arduino continuous `watch` prints its summary and ends the session when
+  the last readiness check fails.
+- The HIL runner rejects CLI usage diagnostics, including prefixed and
+  colored responses, in both default and strict modes.
 - Blocking reads expire across clock wrap even when a clock step skips
   the maximum `uint32_t` timeout.
 - Power-down, same-device configuration changes and failed recovery preserve

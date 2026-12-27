@@ -3081,6 +3081,8 @@ static void seedUnconsumedReadyFlag(OPT4001::OPT4001& dev, FakeBus& bus) {
 static void assertFrozenResultThenAdvance(OPT4001::OPT4001& dev, FakeBus& bus) {
   const bool hadSample = dev.hasSample();
   const uint32_t timestamp = dev.sampleTimestampMs();
+  // Detect destructive FLAGS probes even when CONFIGURATION cleared ready.
+  bus.registers[cmd::REG_FLAGS] |= cmd::MASK_FLAG_H;
   const uint16_t flagsBefore = bus.registers[cmd::REG_FLAGS];
   Sample sample;
   TEST_ASSERT_TRUE(dev.readSample(sample).is(Err::MEASUREMENT_NOT_READY));
@@ -3091,6 +3093,7 @@ static void assertFrozenResultThenAdvance(OPT4001::OPT4001& dev, FakeBus& bus) {
   TEST_ASSERT_EQUAL_HEX16(flagsBefore, bus.registers[cmd::REG_FLAGS]);
   Flags flags;
   TEST_ASSERT_TRUE(dev.readFlags(flags).ok());
+  TEST_ASSERT_TRUE(flags.highThreshold);
   TEST_ASSERT_EQUAL((flagsBefore & cmd::MASK_CONVERSION_READY_FLAG) != 0, flags.conversionReady);
   TEST_ASSERT_TRUE(dev.readSample(sample).is(Err::MEASUREMENT_NOT_READY));
   TEST_ASSERT_EQUAL(hadSample, dev.hasSample());

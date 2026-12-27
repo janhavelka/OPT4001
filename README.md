@@ -340,6 +340,10 @@ Transport statuses are never collapsed to `DEVICE_NOT_FOUND`.
 Both CLIs use fixed 192-byte command storage; an overlong line is discarded
 completely and cannot dispatch as a truncated command.
 
+In Arduino continuous `watch`, a readiness error consumes one attempt.
+The last attempt prints the summary and ends the session even on error.
+Pending readiness consumes no attempts.
+
 Some CLI commands have hardware side effects: `flags` / `status` consume
 clear-on-read FLAGS, `reset` is bus-wide, `wreg` can desynchronise the cached
 configuration, and `selfcheck` performs conversions and recovery. `diag`
@@ -377,6 +381,8 @@ writes bounded Markdown/JSON transcripts under `hil_logs/`. It does not
 manipulate power, GPIO fixtures, or stuck-bus hardware; INT and reset/recovery
 groups stay disabled unless the operator requests them explicitly
 (`--include-int`, and `--include-fault` with `--confirm-faults`).
+The runner treats a CLI `Usage:` diagnostic as a failed command even when
+the response also contains a success or warning line.
 
 ```bash
 python tools/hil_opt4001_runner.py --parser-self-test

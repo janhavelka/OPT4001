@@ -39,12 +39,12 @@ PREAMBLE = r'''
 } } while (false)
 #define LOGW(...) ((void)0)
 #define LOGE(...) ((void)0)
-void printStatus(const OPT4001::Status&) {}
 '''
 
 
 def rollback_source() -> str:
     return PREAMBLE + r'''
+void printStatus(const OPT4001::Status&) {}
 struct Bus {
   uint8_t address = 0x45;
   bool checkHandle = false;
@@ -203,17 +203,19 @@ struct Output {
     text += buffer;
   }
 } Serial;
+void printStatus(const OPT4001::Status& status) { Serial.println(OPT4001::errorName(status.code)); }
 struct Driver {
   OPT4001::Mode mode = OPT4001::Mode::CONTINUOUS;
   unsigned polls = 0;
   unsigned samples = 0;
   unsigned starts = 0;
   bool ready = false;
+  OPT4001::Status readyStatus;
   OPT4001::Mode getMode() const { return mode; }
   OPT4001::Status conversionReady(bool& value) {
     ++polls;
     value = ready;
-    return OPT4001::Status::Ok();
+    return readyStatus;
   }
   OPT4001::Status readSample(OPT4001::Sample&) { ++samples; return OPT4001::Status::Ok(); }
   OPT4001::Status tryReadSample(OPT4001::Sample& sample, bool& didRead) {
@@ -250,6 +252,35 @@ int main(int argc, char** argv) {
     for (unsigned i = 0; i < 4; ++i) { handleWatch(); ++nowMs; }
     CHECK(device.samples == 4); // Ready data follows the requested 1 ms cadence.
     CHECK(watchState.lastStepMs == nowMs - 1);
+  } else if (scenario == "last_readiness_error" || scenario == "first_readiness_error") {
+    const bool last = scenario == "last_readiness_error";
+    watchState.remaining = last ? 1 : 2;
+    device.readyStatus = OPT4001::Status::Error(OPT4001::Err::I2C_TIMEOUT, "readiness");
+    handleWatch();
+    CHECK(device.polls == 1 && device.samples == 0);
+    CHECK(Serial.text.find("I2C_TIMEOUT\n") == 0);
+    if (!last) {
+      CHECK(watchState.active && watchState.remaining == 1);
+      CHECK(watchState.failCount == 1 && !watchState.waitingConversion);
+      CHECK(Serial.text.find("watch summary") == std::string::npos);
+      device.readyStatus = OPT4001::Status::Ok();
+      device.ready = true;
+      handleWatch();
+      CHECK(device.polls == 1); // The failed attempt restarted the interval.
+      nowMs += watchState.intervalMs;
+      handleWatch();
+      CHECK(device.polls == 2 && device.samples == 1);
+    }
+    CHECK(!watchState.active);
+    const auto summary = Serial.text.find("=== watch summary ===");
+    CHECK(summary != std::string::npos);
+    CHECK(Serial.text.find("=== watch summary ===", summary + 1) == std::string::npos);
+    CHECK(Serial.text.find("watch cancelled") == std::string::npos);
+    CHECK(Serial.text.find(last ? "ok=0 warn=0 fail=1" : "ok=1 warn=0 fail=1") != std::string::npos);
+    const auto output = Serial.text;
+    const auto polls = device.polls;
+    for (unsigned i = 0; i < 4; ++i) { nowMs += WATCH_MIN_POLL_MS; handleWatch(); }
+    CHECK(Serial.text == output && device.polls == polls);
   } else if (scenario == "continuous_retries" || scenario == "oneshot_retries") {
     const bool oneShot = scenario == "oneshot_retries";
     if (oneShot) {
@@ -261,6 +292,7 @@ int main(int argc, char** argv) {
     CHECK(device.polls == 1);
     for (unsigned i = 1; i < WATCH_MIN_POLL_MS; ++i) { ++nowMs; handleWatch(); }
     CHECK(device.polls == 1); // Repeated pending checks must not hit the transport.
+    CHECK(watchState.remaining == 20);
     ++nowMs;
     device.ready = true;
     handleWatch();
@@ -350,6 +382,12 @@ class CliWorkflowsTest(unittest.TestCase):
 
     def test_continuous_cadence(self) -> None:
         self.run_case("watch", "continuous_cadence")
+
+    def test_continuous_readiness_error_finishes_last_attempt(self) -> None:
+        self.run_case("watch", "last_readiness_error")
+
+    def test_continuous_readiness_error_then_success(self) -> None:
+        self.run_case("watch", "first_readiness_error")
 
     def test_profile_success_preserves_bound_settings(self) -> None:
         for example in ("arduino", "idf"):

@@ -102,6 +102,24 @@ class HilOpt4001RunnerParserTest(unittest.TestCase):
                 self.assertEqual("FAIL", status)
                 self.assertNotEqual("", reason)
 
+    def test_usage_diagnostics_override_other_response_tokens(self) -> None:
+        cases = (
+            ("Usage: watch [count] [intervalMs]", "watch xyz"),
+            ("[W] Usage: watch [count] [intervalMs]", "watch xyz"),
+            ("[W] Usage: read [force] [N]", "read xyz"),
+            ("> [W] Usage: read [force] [N]", "read xyz"),
+            ("  \t> uSaGe: watch force [count] [intervalMs]", "watch force xyz"),
+            ("\x1b[33m[W]\x1b[0m Usage: slot <0..3>", "slot xyz"),
+            ("Status: OK\r\n  [W] Usage: read [force] [N]", "read xyz"),
+            ("Status: CRC_ERROR\nUsage: read [force] [N]", "read xyz"),
+        )
+        for sample, command in cases:
+            for strict in (False, True):
+                with self.subTest(sample=sample, command=command, strict=strict):
+                    status, reason = hil.classify_output(hil.strip_ansi(sample), command, strict)
+                    self.assertEqual("FAIL", status)
+                    self.assertIn("usage:", reason.lower())
+
     def test_zero_failure_counters_are_not_failures(self) -> None:
         samples = (
             "selftest fail=0 OK",
@@ -118,6 +136,7 @@ class HilOpt4001RunnerParserTest(unittest.TestCase):
         samples = (
             ("Settings snapshot:\n  Timeout / offline threshold: 50 ms / 5\n", "cfg"),
             ("online    Show online/offline state\n", "help"),
+            ("Memory usage: 20%\n", "help"),
             ("Job busy: false\n", "job"),
         )
         for sample, command in samples:

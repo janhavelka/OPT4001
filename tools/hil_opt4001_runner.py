@@ -19,7 +19,7 @@ IDF_CTIME_VALUES = ["600", "1", "2", "3", "6", "12", "25", "50", "100", "200", "
 
 FAIL_PATTERNS = [
     re.compile(r"\bUNKNOWN COMMAND\b", re.IGNORECASE),
-    re.compile(r"\bUsage:\b", re.IGNORECASE),
+    re.compile(r"^[ \t]*(?:>[ \t]*)?(?:\[W\][ \t]*)?Usage:", re.IGNORECASE | re.MULTILINE),
     re.compile(r"\bExpected value\b", re.IGNORECASE),
     re.compile(r"\bInvalid\b", re.IGNORECASE),
     re.compile(r"\bDEVICE_NOT_FOUND\b", re.IGNORECASE),
@@ -316,6 +316,7 @@ def parser_self_test() -> bool:
         ("Status: DEVICE_NOT_FOUND", None, False, "FAIL"),
         ("Status: I2C_TIMEOUT", None, False, "FAIL"),
         ("Status: CRC_ERROR", None, False, "WARN"),
+        ("Usage: watch [count] [intervalMs]", "watch xyz", True, "FAIL"),
         ("selftest fail=0 OK", None, False, "PASS"),
         ("DEVICE_ID raw=0x0121 didh=0x121 match=true", "id", True, "PASS"),
         ("unrelated prompt text", "probe", True, "UNKNOWN"),

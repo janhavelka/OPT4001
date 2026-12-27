@@ -778,39 +778,27 @@ void handleWatch() {
         (now - watchState.lastPollMs) < WATCH_MIN_POLL_MS) return;
     watchState.lastPollMs = now;
     bool ready = false;
-    OPT4001::Status readySt = device.conversionReady(ready);
+    const OPT4001::Status readySt = device.conversionReady(ready);
     watchState.waitingConversion = readySt.ok() && !ready;
-    if (!readySt.ok()) {
-      recordWatchStatus(readySt);
-      printStatus(readySt);
-      watchState.lastStepMs = now;
-      watchState.remaining--;
-      return;
-    }
-    if (!ready) {
+    if (watchState.waitingConversion) {
       return;
     }
 
     OPT4001::Sample sample;
-    OPT4001::Status st = device.readSample(sample);
-    if (!sampleStatusHasData(st)) {
-      recordWatchStatus(st);
-      printStatus(st);
-      watchState.lastStepMs = now;
-      watchState.remaining--;
-    } else {
+    const OPT4001::Status st = readySt.ok() ? device.readSample(sample) : readySt;
+    recordWatchStatus(st);
+    if (readySt.ok() && sampleStatusHasData(st)) {
       recordWatchSample(sample);
-      recordWatchStatus(st);
       Serial.printf("  %s[#%lu]%s ", LOG_COLOR_CYAN,
                     static_cast<unsigned long>(watchState.okCount + watchState.warnCount + watchState.failCount),
                     LOG_COLOR_RESET);
       printSample(sample);
-      if (sampleStatusWarn(st)) {
-        printStatus(st);
-      }
-      watchState.lastStepMs = now;
-      watchState.remaining--;
     }
+    if (!st.ok()) {
+      printStatus(st);
+    }
+    watchState.lastStepMs = now;
+    watchState.remaining--;
   } else {
     if (!watchState.waitingConversion) {
       if (watchState.intervalMs > 0U && (now - watchState.lastStepMs) < watchState.intervalMs) {
