@@ -252,6 +252,7 @@ counter-based read, so equal counters are conservatively rejected. Poll faster
 than 16 conversions when every conversion matters. Power-down, measurement
 changes and failed recovery preserve the trusted counter. A new binding,
 device reset or successful `recover()` starts a new sequence.
+With a trusted counter, an old ready flag cannot release a pending one-shot.
 
 `Config::nowMs` is the authoritative clock when supplied. Otherwise `tick()` and
 `poll()` update the driver's caller clock. Blocking helpers accept timeouts

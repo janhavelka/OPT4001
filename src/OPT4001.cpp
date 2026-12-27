@@ -325,17 +325,15 @@ void OPT4001::tick(uint32_t nowMs) {
     return;
   }
 
-  if (!_conversionStarted || _conversionReady) {
-    return;
-  }
-
-  if ((nowMs - _conversionStartMs) < getOneShotBudgetMs(_pendingMode)) {
+  const uint32_t elapsedMs = nowMs - _conversionStartMs;
+  if (!_conversionStarted || elapsedMs < getOneShotBudgetMs(_pendingMode)) {
     return;
   }
 
   bool ready = false;
   (void)_refreshReadinessEvidence(ready);
-  if (!ready && static_cast<uint32_t>(nowMs - _conversionStartMs) >= _readTimeoutMs()) {
+  if (_conversionStarted && elapsedMs >= _readTimeoutMs()) {
+    // An unread flag may be stale. Expire ownership without dropping evidence.
     _conversionStarted = false;
     _pendingMode = Mode::POWER_DOWN;
   }
@@ -1895,7 +1893,7 @@ Status OPT4001::_refreshReadinessEvidence(bool& ready) {
     const uint8_t counter =
         static_cast<uint8_t>((lsbCrc & cmd::MASK_COUNTER) >> cmd::BIT_COUNTER);
     if (_sampleCounterIsFresh(counter)) {
-      _latchReadinessEvidence();
+      _latchReadinessEvidence(true);
       ready = true;
       return Status::Ok();
     }
@@ -1914,13 +1912,12 @@ Status OPT4001::_refreshReadinessEvidence(bool& ready) {
   return st;
 }
 
-void OPT4001::_latchReadinessEvidence() {
+void OPT4001::_latchReadinessEvidence(bool counterAdvanced) {
   _sampleAvailable = true;
   _conversionReady = true;
-  if (_config.mode != Mode::CONTINUOUS) {
-    // The device auto-clears OPERATING_MODE when a one-shot completes, so the
-    // driver must release its one-shot ownership no matter which evidence
-    // source proved the conversion ready.
+  // With a baseline, FLAGS may still describe the previous conversion.
+  // Keep the one-shot pending until the counter advances or we accept a frame.
+  if (_config.mode != Mode::CONTINUOUS && (counterAdvanced || !_lastFreshCounterValid)) {
     _conversionStarted = false;
     _pendingMode = Mode::POWER_DOWN;
   }
@@ -1930,7 +1927,7 @@ void OPT4001::_captureReadinessFromFlags(uint16_t raw) {
   if ((raw & cmd::MASK_CONVERSION_READY_FLAG) == 0U) {
     return;
   }
-  _latchReadinessEvidence();
+  _latchReadinessEvidence(false);
 }
 
 bool OPT4001::_intFreshEvidenceAsserted() const {
@@ -2568,7 +2565,7 @@ Status OPT4001::_pollReadJob(uint32_t nowMs, uint8_t& remainingInstructions) {
         const uint8_t counter =
             static_cast<uint8_t>((raw & cmd::MASK_COUNTER) >> cmd::BIT_COUNTER);
         if (_sampleCounterIsFresh(counter)) {
-          _latchReadinessEvidence();
+          _latchReadinessEvidence(true);
         }
       }
       if (_conversionReady || _sampleAvailable) {

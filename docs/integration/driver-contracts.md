@@ -109,6 +109,9 @@ transaction and scheduling delay.
 Typed and raw FLAGS reads preserve an observed conversion-ready bit in software;
 a subsequent read of cleared FLAGS does not erase that evidence. Valid samples
 with the same counter as the last accepted fresh sample are still rejected.
+With a trusted counter, a captured flag can prompt a frame read but cannot
+end a pending one-shot on its own. The driver waits for a changed counter or
+an accepted frame. Rejecting a duplicate leaves the one-shot pending.
 The counter wraps every 16 conversions, so a complete missed wrap cannot be
 distinguished from no new conversion while preserving latched FLAGS. An old
 ready flag can also remain set after a counter-based read. Use

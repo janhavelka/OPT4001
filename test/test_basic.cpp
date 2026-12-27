@@ -3188,6 +3188,69 @@ void test_reconfigure_when_ready_survives() {
   checkSameDeviceReconfiguration(true);
 }
 
+void test_one_shot_ownership_survives_stale_flags_after_power_down() {
+  for (bool retainReady : {false, true}) {
+    FakeBus bus;
+    bus.retainReadyOnConfig = retainReady;
+    OPT4001::OPT4001 dev;
+    seedUnconsumedReadyFlag(dev, bus);
+    TEST_ASSERT_TRUE(dev.powerDown().ok());
+    TEST_ASSERT_TRUE(dev.startConversion().inProgress());
+    const uint32_t writes = bus.writeCalls;
+
+    Flags flags;
+    TEST_ASSERT_TRUE(dev.readFlags(flags).ok());
+    TEST_ASSERT_EQUAL(retainReady, flags.conversionReady);
+    Sample sample;
+    TEST_ASSERT_TRUE(dev.readSample(sample).is(Err::MEASUREMENT_NOT_READY));
+    TEST_ASSERT_FALSE(dev.hasSample());
+    TEST_ASSERT_TRUE(dev.startConversion().is(Err::BUSY));
+    TEST_ASSERT_TRUE(dev.readFreshBlocking(sample, 0).is(Err::TIMEOUT));
+    TEST_ASSERT_EQUAL_UINT32(writes, bus.writeCalls);
+
+    TEST_ASSERT_TRUE(dev.startReadSample().inProgress());
+    const uint32_t reads = bus.readCalls;
+    TEST_ASSERT_TRUE(dev.poll(bus.nowMs, 1).inProgress());
+    TEST_ASSERT_EQUAL_UINT32(reads, bus.readCalls);
+    bus.nowMs += dev.getOneShotBudgetMs(Mode::ONE_SHOT);
+    seedSample(bus, cmd::REG_RESULT, 0, 322, 2);
+    markConversionReady(bus);
+    TEST_ASSERT_TRUE(dev.poll(bus.nowMs, 1).inProgress());
+    TEST_ASSERT_EQUAL_UINT32(reads + 1, bus.readCalls);
+    TEST_ASSERT_TRUE(dev.poll(bus.nowMs, 1).ok());
+    TEST_ASSERT_EQUAL_UINT32(reads + 2, bus.readCalls);
+    TEST_ASSERT_TRUE(dev.getLastSample(sample).ok());
+    TEST_ASSERT_EQUAL_UINT8(2, sample.counter);
+    TEST_ASSERT_TRUE(dev.startConversion().inProgress());
+  }
+}
+
+void test_tick_expires_one_shot_with_unread_retained_flag() {
+  FakeBus bus;
+  bus.retainReadyOnConfig = true;
+  OPT4001::OPT4001 dev;
+  seedUnconsumedReadyFlag(dev, bus);
+  TEST_ASSERT_TRUE(dev.powerDown().ok());
+  TEST_ASSERT_TRUE(dev.startConversion().inProgress());
+  uint16_t flags = 0;
+  TEST_ASSERT_TRUE(dev.readFlagsRaw(flags).ok());
+  TEST_ASSERT_EQUAL_HEX16(cmd::MASK_CONVERSION_READY_FLAG, flags);
+
+  const uint32_t reads = bus.readCalls;
+  bus.nowMs += dev._readTimeoutMs() - 1;
+  dev.tick(bus.nowMs);
+  TEST_ASSERT_TRUE(dev._conversionStarted);
+  ++bus.nowMs;
+  dev.tick(bus.nowMs);
+  TEST_ASSERT_FALSE(dev._conversionStarted);
+  TEST_ASSERT_TRUE(dev._pendingMode == Mode::POWER_DOWN);
+  TEST_ASSERT_TRUE(dev._conversionReady);
+  TEST_ASSERT_EQUAL_UINT32(reads, bus.readCalls);
+  Sample sample;
+  TEST_ASSERT_TRUE(dev.readSample(sample).is(Err::MEASUREMENT_NOT_READY));
+  TEST_ASSERT_FALSE(dev.hasSample());
+}
+
 void test_failed_recovery_preserves_trusted_counter() {
   for (uint32_t write = 1; write <= 4; ++write) {
     FakeBus bus;
@@ -5589,6 +5652,8 @@ int main() {
   RUN_TEST(test_fresh_counter_wrap_15_to_0_is_fresh);
   RUN_TEST(test_reconfigure_when_ready_clears);
   RUN_TEST(test_reconfigure_when_ready_survives);
+  RUN_TEST(test_one_shot_ownership_survives_stale_flags_after_power_down);
+  RUN_TEST(test_tick_expires_one_shot_with_unread_retained_flag);
   RUN_TEST(test_failed_recovery_preserves_trusted_counter);
   RUN_TEST(test_identity_and_power_down_failures_preserve_freshness);
   RUN_TEST(test_reset_recovery_and_new_binding_accept_same_first_counter);

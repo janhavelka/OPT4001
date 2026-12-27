@@ -183,6 +183,7 @@ represent published releases.
   the maximum `uint32_t` timeout.
 - Power-down, same-device configuration changes and failed recovery preserve
   duplicate detection even if a previous conversion left its ready flag set.
+  A retained flag no longer releases a newly started one-shot early.
 - Synchronous fresh reads report offline or poll ownership errors before
   checking readiness, including cached evidence and short blocking waits.
 - Local adapter refusals preserve health and known hardware settings.

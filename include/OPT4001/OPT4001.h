@@ -379,7 +379,8 @@ public:
   /// Without Config::nowMs and before the first tick()/poll() timestamp,
   /// conversion/retry timing gates are disabled; repeated checks may repeatedly
   /// read clear-on-read FLAGS. Supply and advance a clock to throttle probes.
-  /// @param[out] ready Set true when a fresh sample can be read
+  /// @param[out] ready True when evidence permits a frame read. A retained
+  /// flag can still yield MEASUREMENT_NOT_READY if the frame is a duplicate.
   /// @return Status::Ok() with ready=false when no sample is ready; transport errors are returned
   Status conversionReady(bool& ready);
   /// Convenience readiness check with the same clock/FLAGS behavior as the
@@ -489,6 +490,8 @@ public:
   /// Read FLAGS register. Register 0x0C is clear-on-read; this clears the
   /// device's latched FLAGS view, including conversion-ready and threshold flags.
   /// The driver captures conversion-ready evidence before the hardware clear.
+  /// Once a trusted counter exists, a captured flag alone cannot release a
+  /// pending one-shot because the flag may predate the conversion.
   /// Raw reads of 0x0C or raw blocks spanning 0x0C have the same hardware side
   /// effect.
   Status readFlags(Flags& out);
@@ -742,7 +745,7 @@ private:
   /// Latch readiness evidence from any source. In one-shot modes the device
   /// auto-clears OPERATING_MODE when the conversion completes, so proven
   /// readiness also releases driver-side one-shot ownership.
-  void _latchReadinessEvidence();
+  void _latchReadinessEvidence(bool counterAdvanced);
   void _captureReadinessFromFlags(uint16_t raw);
   void _finishApplyConfig(uint32_t nowMs);
   void _markHardwareConfigDirty(const Status& st);
