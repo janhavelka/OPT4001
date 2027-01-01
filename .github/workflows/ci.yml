@@ -82,6 +82,9 @@ jobs:
       - name: Enforce CI action pinning
         run: python tools/check_ci_action_pins.py
 
+      - name: Check the copied shared parts
+        run: python tools/testkit/check_copy.py
+
       - name: Enforce cross-framework CLI contract
         run: python tools/check_cli_contract.py
 
