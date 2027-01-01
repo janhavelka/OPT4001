@@ -85,6 +85,9 @@ jobs:
       - name: Enforce cross-framework CLI contract
         run: python tools/check_cli_contract.py
 
+      - name: Check driver tables
+        run: python tools/check_driver_tables.py
+
       - name: Enforce native ESP-IDF example contract
         run: python tools/check_idf_example_contract.py
 
@@ -127,6 +130,9 @@ jobs:
 
       - name: Enforce example CLI contract
         run: python tools/check_cli_contract.py
+
+      - name: Check driver tables
+        run: python tools/check_driver_tables.py
 
       - name: Enforce IDF example contract
         run: python tools/check_idf_example_contract.py

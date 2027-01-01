@@ -32,9 +32,10 @@ for timing, recovery and error handling.
    source holding a shared line asserted. The application owns any interrupt
    capture and signaling.
 
-4. High-speed I2C entry and SMBus alert response are not wrapped as dedicated
-   driver APIs.
-   The application or bus controller handles these bus-wide procedures.
+4. High-speed I2C entry is not wrapped as a driver API.
+   The controller has to send the code 00001xxx before the address (TI SBOS993A
+   §8.5.2.1), which belongs to the bus driver. The SMBus alert response needs the
+   optional `Config::i2cRead` callback, see `readAlertResponse()`.
 
 5. Window-transmission and similar optical calibration factors are left to the
    application layer.

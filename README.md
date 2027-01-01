@@ -216,18 +216,66 @@ and idle `poll()`. A competing start leaves the active job's status intact.
 - Check `hardwareConfigDirty()` and `hardwareConfigDirtyError()` after raw
   writes or failed configuration updates. A timeout can follow delivery of
   a single configuration write, power-down or the first threshold at attach.
+- Call `invalidateDeviceState()` when the sensor may have lost its settings:
+  after a brown-out or power cycle of its supply, or after another driver sent
+  a general-call reset. It sends nothing. Starts and sample reads then return
+  `CONFIG_UNKNOWN` until `recover()` has written the settings and read them back.
+- The driver finds some restarts alone. It compares every threshold,
+  CONFIGURATION and INT register that it reads with the last settings, and one
+  difference has the same effect as `invalidateDeviceState()`. It looks after an
+  all-zero result and before `TIMEOUT` in continuous mode. A restart between two
+  one-shots stays unseen: the light is right, but thresholds and INT settings
+  have their reset values. If you need them, call `getThresholds()` from time to
+  time.
 - `powerDown()` reports write errors. `end()` attempts best-effort shutdown.
   `unbind()` releases the binding without I2C.
 - **General-call reset affects the entire bus.** Use `softReset()`,
   `resetAndReapply()` or `startResetAndReapply()` only when all devices
-  tolerate address `0x00` and command `0x06`. If delivery is uncertain,
-  the driver drops measurement state and burst framing. Use `recover()` to
-  reapply the desired settings before fresh reads.
+  tolerate address `0x00` and command `0x06`. Then call
+  `invalidateDeviceState()` and `recover()` on every other OPT4001 object. If
+  delivery is uncertain, the same applies to this one.
+- With `InterruptLatch::LATCHED` an alert holds INT until FLAGS are read or an
+  SMBus alert response is answered. When several devices share the line,
+  `readAlertResponse()` returns the address of one asserting device, lowest
+  address first, and that device releases the line. Repeat it until the line is
+  released. It needs the optional `Config::i2cRead` callback.
 
 See the [driver contracts](docs/integration/driver-contracts.md) for clock
 ownership, recovery, cancellation and numeric limits. The application handles
-optical compensation, INT capture and input triggering, high-speed bus entry
-and SMBus alert arbitration.
+optical compensation, INT capture and input triggering.
+
+## Chip Functions
+
+Sections of TI SBOS993A and the calls for them. The header table at the
+`OPT4001` class lists all calls that write. `tools/check_driver_tables.py`
+compares both tables with the code.
+
+| Section | Chip function | Calls |
+| --- | --- | --- |
+| §7.5 | Power-on reset | No call: the data sheet gives no start-up time. The application waits until the supply is stable, calls `begin()` and tries again after an error. |
+| §8.3.3.1 | Sample counter | `readSample()`, `sampleCounterDelta()` |
+| §8.3.3.2 | Output CRC | `readSample()`, `setVerifyCrc()` |
+| §8.3.4 | FIFO with three older results | `readBurst()`, `startReadBurst()`, `readSampleSlot()` |
+| §8.4.1 | Power-down mode | `powerDown()`, `setMode()` |
+| §8.4.1 | Continuous mode | `setMode()`, `startConfigureMeasurement()`, `readSample()` |
+| §8.4.1 | One-shot with forced or regular auto-range | `startConversion()`, `readBlocking()`, `getOneShotBudgetMs()` |
+| §8.4.1 | One-shot by a pulse on INT | `setIntDirection()`, then `readSample()`. The application drives the pin. |
+| §8.4.1 | Quick wake | `setQuickWake()`, `configureMeasurement()` |
+| §8.4.2 | Thresholds and fault count | `setThresholds()`, `setThresholdsLux()`, `getThresholds()`, `restoreDefaultThresholds()`, `setFaultCount()` |
+| §8.4.2 | INT latch and polarity | `setInterruptLatch()`, `setInterruptPolarity()`, `readIntPinAsserted()` |
+| §8.4.2 | INT function: threshold, each conversion, each fourth conversion | `setIntConfig()`, `enableThresholdInterrupt()`, `enableConversionReadyInterrupt()`, `enableFifoFullInterrupt()` |
+| §8.4.3 | Light range, automatic or one of nine | `setRange()`, `configureMeasurement()`, `getRangeFullScaleLux()` |
+| §8.4.4 | Conversion time, 12 values | `setConversionTime()`, `configureMeasurement()`, `getConversionTimeUs()` |
+| §8.4.5 | Light in lux, one scale for each package | `readLux()`, `readMilliLux()`, `readMicroLux()`, `adcCodesToLux()`, `luxToThreshold()` |
+| §8.4.6 | Resolution | `getRangeResolutionLux()`, `getEffectiveBits()` |
+| §8.5.1 | Interface reset after SCL was low for 28 ms | No call: the chip does this alone. Every transfer selects its register again, so the driver needs no action. |
+| §8.5.1.1 | Three addresses | `bind()`, `begin()` |
+| §8.5.2.1 | High-speed mode | No call: the controller sends the code 00001xxx before the address, so this belongs to the bus driver. |
+| §8.5.2.2 | Burst read | `setBurstMode()`, `readBurst()`, `readRegisters()` |
+| §8.5.2.3 | Reset by general call 06h, for every device on the bus that supports it | `softReset()`, `resetAndReapply()`, `startResetAndReapply()`, then `invalidateDeviceState()` on the other drivers |
+| §8.5.2.4 | SMBus alert response, with the optional `i2cRead` callback | `readAlertResponse()` |
+| §8.6.1.13 | Flags: overload, ready, high, low | `readFlags()`, `clearFlags()`, `clearConversionReadyFlag()` |
+| §8.6.1.14 | Device ID | `readDeviceId()`, `probe()` |
 
 ## Examples
 

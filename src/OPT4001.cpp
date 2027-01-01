@@ -127,6 +127,10 @@ float adcCodesToLux64(uint64_t adcCodes, float luxLsb) {
                             static_cast<double>(luxLsb));
 }
 
+Status deviceStateLostStatus() {
+  return Status::Error(Err::CONFIG_UNKNOWN, "Sensor settings unknown, call recover()");
+}
+
 uint32_t ceilUsToMs(uint32_t microseconds) {
   return (microseconds + 999U) / 1000U;
 }
@@ -285,7 +289,8 @@ Status OPT4001::begin(const Config& config) {
 void OPT4001::tick(uint32_t nowMs) {
   _observeHostMs(nowMs);
   nowMs = _nowMs();
-  if (!_initialized || _pollJob != PollJob::NONE || !_conversionStarted || _conversionReady) {
+  if (!_initialized || _deviceStateLost || _pollJob != PollJob::NONE ||
+      !_conversionStarted || _conversionReady) {
     return;
   }
 
@@ -389,10 +394,54 @@ Status OPT4001::recover() {
   }
 
   st = _applyConfig();
+  // Every word read back is compared, see _observeRegister().
+  for (uint8_t reg = cmd::REG_THRESHOLD_L;
+       st.ok() && reg <= cmd::REG_INT_CONFIGURATION; ++reg) {
+    uint16_t value = 0;
+    st = _readRegister16Tracked(reg, value);
+    if (!st.ok()) {
+      _loseDeviceState(st);
+    } else if (_deviceStateLost) {
+      st = deviceStateLostStatus();
+    }
+  }
   if (st.ok()) {
     // Recovery may follow an external reset. Only a completed recovery
     // starts a new counter sequence.
     _lastFreshCounterValid = false;
+  }
+  return st;
+}
+
+Status OPT4001::invalidateDeviceState() {
+  if (!_initialized) {
+    return Status::Error(Err::NOT_INITIALIZED, "Driver not initialized");
+  }
+  if (_pollJob != PollJob::NONE) {
+    return Status::Error(Err::BUSY, "Poll job already active");
+  }
+  _loseDeviceState(
+      Status::Error(Err::CONFIG_UNKNOWN, "Device state invalidated by the application"));
+  return Status::Ok();
+}
+
+Status OPT4001::readAlertResponse(AlertResponse& out) {
+  if (!_initialized) {
+    return Status::Error(Err::NOT_INITIALIZED, "Driver not initialized");
+  }
+  if (_pollJob != PollJob::NONE) {
+    return Status::Error(Err::BUSY, "Poll job already active");
+  }
+  if (_config.i2cRead == nullptr) {
+    return Status::Error(Err::INVALID_CONFIG, "Alert response requires Config::i2cRead");
+  }
+  uint8_t answer = 0;
+  // Any device can answer or stay silent, so this is no proof about this sensor.
+  const Status st = _config.i2cRead(cmd::ALERT_RESPONSE_ADDRESS, &answer, 1,
+                                    _config.i2cTimeoutMs, _config.i2cUser);
+  if (st.ok()) {
+    out.address = static_cast<uint8_t>(answer >> 1);
+    out.aboveHighThreshold = (answer & 1U) != 0U;
   }
   return st;
 }
@@ -547,6 +596,9 @@ void OPT4001::_recordOneShot(Mode mode, bool unproven) {
 }
 
 Status OPT4001::_checkOneShotStart() {
+  if (_deviceStateLost) {
+    return deviceStateLostStatus();
+  }
   if (_oneShotUnproven) {
     const Status st = _probeReadiness();
     if (!st.ok()) {
@@ -647,13 +699,15 @@ Status OPT4001::_startReadJob(PollJob job) {
   if (!_initialized) {
     return _lastPollStatus = Status::Error(Err::NOT_INITIALIZED, "Driver not initialized");
   }
+  if (_deviceStateLost) {
+    return _lastPollStatus = deviceStateLostStatus();
+  }
   const bool burst = job == PollJob::READ_BURST;
   if (!_hwBurstEnabled) {
     return _lastPollStatus = Status::Error(Err::INVALID_CONFIG,
         burst ? "Poll burst requires I2C burst mode" : "Poll sample requires I2C burst mode");
   }
-  if (_resetUncertain ||
-      (_config.mode != Mode::CONTINUOUS && !_conversionStarted && !_conversionReady)) {
+  if (_config.mode != Mode::CONTINUOUS && !_conversionStarted && !_conversionReady) {
     return _lastPollStatus = Status::Error(Err::MEASUREMENT_NOT_READY, "No conversion pending");
   }
 
@@ -833,6 +887,10 @@ Status OPT4001::readBurst(BurstFrame& out) {
   }
   if (!status.ok() && status.code != Err::CRC_ERROR) {
     return status;
+  }
+  const Status restart = _checkRestart(frame.newest);
+  if (!restart.ok()) {
+    return restart;
   }
   if (_sampleCounterIsDuplicate(frame.newest)) {
     _clearReadinessEvidence();
@@ -1712,6 +1770,60 @@ void OPT4001::_observeRegister(uint8_t reg, uint16_t value) {
   } else if (reg == cmd::REG_INT_CONFIGURATION) {
     _hwBurstEnabled = (value & cmd::MASK_I2C_BURST) != 0U;
   }
+  uint16_t expected = 0;
+  if (!_expectedSetting(reg, expected)) {
+    return;
+  }
+  if (reg == cmd::REG_CONFIGURATION && (value & cmd::MASK_MODE) != cmd::MASK_MODE) {
+    value &= static_cast<uint16_t>(~cmd::MASK_MODE);  // A one-shot can still run.
+  }
+  if (value != expected) {
+    // The chip restarted or somebody else wrote to it. Then no setting is sure.
+    _loseDeviceState(
+        Status::Error(Err::CONFIG_UNKNOWN, "Sensor does not hold the settings", reg));
+  }
+}
+
+bool OPT4001::_expectedSetting(uint8_t reg, uint16_t& value) const {
+  if (!_initialized || _hardwareConfigDirty) {
+    return false;
+  }
+  switch (reg) {
+    case cmd::REG_THRESHOLD_L: value = _packThreshold(_config.lowThreshold); return true;
+    case cmd::REG_THRESHOLD_H: value = _packThreshold(_config.highThreshold); return true;
+    case cmd::REG_CONFIGURATION: value = _buildConfigurationRegister(_config.mode); return true;
+    case cmd::REG_INT_CONFIGURATION: value = _buildIntConfigurationRegister(); return true;
+    default: return false;
+  }
+}
+
+uint8_t OPT4001::_restartCheckRegister(const Sample& sample) const {
+  // Darkness gives two zero words, and so does a chip that has restarted. One
+  // setting that differs from its reset value tells them apart.
+  if (sample.resultReg != cmd::RESULT_RESET ||
+      sample.resultLsbCrcReg != cmd::RESULT_LSB_CRC_RESET) {
+    return 0;
+  }
+  static constexpr uint16_t RESET_VALUES[] = {
+      cmd::THRESHOLD_L_RESET, cmd::THRESHOLD_H_RESET, cmd::CONFIGURATION_RESET,
+      cmd::INT_CONFIGURATION_RESET};
+  for (uint8_t reg = cmd::REG_THRESHOLD_L; reg <= cmd::REG_INT_CONFIGURATION; ++reg) {
+    uint16_t value = 0;
+    if (_expectedSetting(reg, value) && value != RESET_VALUES[reg - cmd::REG_THRESHOLD_L]) {
+      return reg;
+    }
+  }
+  return 0;
+}
+
+Status OPT4001::_checkRestart(const Sample& sample) {
+  const uint8_t reg = _restartCheckRegister(sample);
+  if (reg == 0U) {
+    return Status::Ok();
+  }
+  uint16_t value = 0;
+  const Status st = _readRegister16Tracked(reg, value);
+  return st.ok() && _deviceStateLost ? deviceStateLostStatus() : st;
 }
 
 Status OPT4001::_writeRegister16Tracked(uint8_t reg, uint16_t value) {
@@ -1771,8 +1883,11 @@ Status OPT4001::_validateDeviceId(uint16_t raw) const {
 Status OPT4001::_refreshReadinessEvidence(bool& ready) {
   ready = false;
   const Status access = _checkTrackedAccess();
-  if (!access.ok() || _resetUncertain) {
+  if (!access.ok()) {
     return access;
+  }
+  if (_deviceStateLost) {
+    return deviceStateLostStatus();
   }
   // Read the clock before the look: a measurement can end right after it, and
   // the task can rest there beyond the limit.
@@ -1786,6 +1901,17 @@ Status OPT4001::_refreshReadinessEvidence(bool& ready) {
   ready = _conversionReady;
   if (!ready && (_waitExpired || _expireWait(nowMs))) {
     _waitExpired = false;
+    if (_config.mode == Mode::CONTINUOUS) {
+      // A chip that has restarted stays in power-down.
+      uint16_t raw = 0;
+      const Status st = _readRegister16Tracked(cmd::REG_CONFIGURATION, raw);
+      if (!st.ok()) {
+        return st;
+      }
+      if (_deviceStateLost) {
+        return deviceStateLostStatus();
+      }
+    }
     return Status::Error(Err::TIMEOUT, "No measurement within the time limit");
   }
   return Status::Ok();
@@ -1845,6 +1971,9 @@ Status OPT4001::_probeReadiness() {
     if (!st.ok()) {
       return st;
     }
+    if (_deviceStateLost) {
+      return deviceStateLostStatus();
+    }
     const Mode mode = static_cast<Mode>((raw & cmd::MASK_MODE) >> cmd::BIT_MODE);
     if (mode == Mode::POWER_DOWN) {
       // An uncertain write could have done nothing or stopped the shot.
@@ -1890,7 +2019,7 @@ void OPT4001::_armReadinessRetry() {
 }
 
 void OPT4001::_captureReadinessFromFlags(uint16_t raw) {
-  if (_pendingMode == Mode::POWER_DOWN && !_resetUncertain &&
+  if (_pendingMode == Mode::POWER_DOWN && !_deviceStateLost &&
       (raw & cmd::MASK_CONVERSION_READY_FLAG) != 0U) {
     _conversionReady = true;
   }
@@ -2248,9 +2377,7 @@ Status OPT4001::_i2cWriteTrackedAddr(uint8_t addr, const uint8_t* buf, size_t le
   if (addr == cmd::GENERAL_CALL_ADDRESS && writeMayHaveReachedDevice(st.code)) {
     _hwBurstEnabled = false;
     if (!st.ok()) {
-      _clearRuntimeState();
-      _resetUncertain = true;
-      _markHardwareConfigDirty(st);
+      _loseDeviceState(st);
     }
   }
   return _updateHealth(st);
@@ -2271,25 +2398,32 @@ Status OPT4001::_readRegister16Raw(uint8_t reg, uint16_t& value) {
 }
 
 Status OPT4001::_readSampleAt(uint8_t msbReg, Sample& out) {
+  if (_deviceStateLost) {
+    return deviceStateLostStatus();
+  }
+  uint16_t words[2] = {};
+  Status st;
   if (_hwBurstEnabled) {
     uint8_t buffer[4] = {};
-    Status st = _i2cWriteReadTracked(&msbReg, 1, buffer, sizeof(buffer));
-    if (!st.ok()) {
-      return st;
-    }
-    const uint16_t result =
-        static_cast<uint16_t>((static_cast<uint16_t>(buffer[0]) << 8) | buffer[1]);
-    const uint16_t lsbCrc =
-        static_cast<uint16_t>((static_cast<uint16_t>(buffer[2]) << 8) | buffer[3]);
-    return _decodeSampleRegisters(result, lsbCrc, out);
+    st = _i2cWriteReadTracked(&msbReg, 1, buffer, sizeof(buffer));
+    words[0] = static_cast<uint16_t>((buffer[0] << 8) | buffer[1]);
+    words[1] = static_cast<uint16_t>((buffer[2] << 8) | buffer[3]);
+  } else {
+    st = _readGuardedRegisters(msbReg, words, 2);
   }
-
-  uint16_t words[2];
-  const Status st = _readGuardedRegisters(msbReg, words, 2);
   if (!st.ok()) {
     return st;
   }
-  return _decodeSampleRegisters(words[0], words[1], out);
+  Sample sample;
+  const Status decoded = _decodeSampleRegisters(words[0], words[1], sample);
+  if (msbReg == cmd::REG_RESULT) {
+    st = _checkRestart(sample);
+    if (!st.ok()) {
+      return st;
+    }
+  }
+  out = sample;
+  return decoded;
 }
 
 Status OPT4001::_readGuardedRegisters(uint8_t msbReg, uint16_t* words, uint8_t count) {
@@ -2516,26 +2650,35 @@ Status OPT4001::_pollReadJob(uint8_t& remainingInstructions) {
     }
 
     if (_pollStep == PollStep::READ_BURST_BLOCK) {
-      BurstFrame burst;
-      Status st = _readBurstBlockTracked(burst);
+      _pollReadStatus = _readBurstBlockTracked(_lastBurst);
       --remainingInstructions;
-      if (!st.ok() && st.code != Err::CRC_ERROR) {
-        return _finishPollJob(st);
+      if (!_pollReadStatus.ok() && _pollReadStatus.code != Err::CRC_ERROR) {
+        return _finishPollJob(_pollReadStatus);
       }
-      if (_sampleCounterIsDuplicate(burst.newest)) {
-        _clearReadinessEvidence();
-        return _finishPollJob(
-            Status::Error(Err::MEASUREMENT_NOT_READY, "Measurement not ready"));
+      if (_restartCheckRegister(_lastBurst.newest) != 0U) {
+        _pollStep = PollStep::CHECK_RESTART;
+        continue;
       }
-      if (_pollJob == PollJob::READ_BURST) {
-        _lastBurst = burst;
-        _lastBurstValid = true;
-      }
-      _markFreshSampleConsumed(burst.newest);
-      return _finishPollJob(st);
+      return _finishReadJob();
+    }
+
+    if (_pollStep == PollStep::CHECK_RESTART) {
+      const Status st = _checkRestart(_lastBurst.newest);
+      --remainingInstructions;
+      return st.ok() ? _finishReadJob() : _finishPollJob(st);
     }
     return _finishPollJob(Status::Error(Err::INVALID_CONFIG, "Invalid poll read state"));
   }
+}
+
+Status OPT4001::_finishReadJob() {
+  if (_sampleCounterIsDuplicate(_lastBurst.newest)) {
+    _clearReadinessEvidence();
+    return _finishPollJob(Status::Error(Err::MEASUREMENT_NOT_READY, "Measurement not ready"));
+  }
+  _lastBurstValid = _pollJob == PollJob::READ_BURST;
+  _markFreshSampleConsumed(_lastBurst.newest);
+  return _finishPollJob(_pollReadStatus);
 }
 
 Status OPT4001::_pollConfigJob(uint8_t& remainingInstructions) {
@@ -2733,9 +2876,16 @@ void OPT4001::_markHardwareConfigDirty(const Status& st) {
   _hardwareConfigDirtyError = st;
 }
 
+void OPT4001::_loseDeviceState(const Status& cause) {
+  _clearRuntimeState();
+  _hwBurstEnabled = false;
+  _deviceStateLost = true;
+  _markHardwareConfigDirty(cause);
+}
+
 void OPT4001::_clearHardwareConfigDirty() {
   _hardwareConfigDirty = false;
-  _resetUncertain = false;
+  _deviceStateLost = false;
   _hardwareConfigDirtyError = Status::Ok();
 }
 

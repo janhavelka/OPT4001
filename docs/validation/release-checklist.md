@@ -27,6 +27,7 @@ Run from the repository root and check each exit code. On Windows,
 ```powershell
 python tools/check_core_timing_guard.py
 python tools/check_cli_contract.py
+python tools/check_driver_tables.py
 python tools/check_ci_action_pins.py
 python tools/hil_opt4001_runner.py --parser-self-test
 python -m unittest discover -s tools -p 'test_*.py'

@@ -28,19 +28,65 @@ one place. Per-method contracts live as Doxygen comments in
   separate device failure.
 - `OFFLINE` is a label. No call is refused because of it, and the next good
   transfer leads back to `READY`. The application decides how often it tries.
-  `recover()` verifies the device ID and reapplies the desired configuration.
+  `recover()` verifies the device ID, reapplies the desired configuration and
+  reads all four registers back.
 - `softReset()`, `resetAndReapply()` and the staged reset job issue a
   bus-wide general call. A successful `softReset()` leaves the driver in
   `UNINIT`. Use a reset only if every device on the bus can tolerate it.
   If the reset may have arrived despite an error, all three paths return
-  that error and mark the configuration dirty. The driver keeps the desired
-  settings. It drops the cached samples, counter baseline, pending shot,
-  readiness and burst framing. Fresh reads stay unavailable until a full
-  apply succeeds. Use `recover()`. Reset clears both result words to zero
-  (TI SBOS993A §8.5.2.3, p. 23 and §§8.6.1.1–2, p. 26).
+  that error and the sensor state is lost, see the next section. Reset clears
+  both result words to zero (TI SBOS993A §8.5.2.3, p. 23 and §§8.6.1.1–2, p. 26).
 - `powerDown()` is the explicit error-reporting one-write shutdown. `end()`
   makes one power-down attempt in every state, ignores its result and moves to
   `UNINIT`. Use `unbind()` when the owner requires a bus-silent path.
+
+## Lost Sensor State
+
+The sensor state is lost after `invalidateDeviceState()`, after a general-call
+reset with an uncertain result, if `recover()` cannot read its settings back,
+and if a register word that the driver reads differs from the last settings.
+One difference ends the trust in all settings. Then:
+
+- The driver keeps the desired settings. It drops the cached samples, counter
+  baseline, pending shot, readiness and burst framing, and sets
+  `hardwareConfigDirty`.
+- Starts, sample reads and readiness checks return `CONFIG_UNKNOWN` without I2C.
+  `tick()` sends nothing. Readbacks, raw access, `probe()`, `powerDown()`,
+  `setThresholds()`, `writeConfiguration()` with a stable mode and
+  `writeIntConfiguration()` stay open and do not end this state.
+- `recover()`, `resetAndReapply()`, every setter that writes all four registers
+  and the matching poll jobs end it.
+
+The comparison covers the words 0x08 to 0x0B of every typed and raw register
+read. A running one-shot is no difference. After a raw write or a failed write
+the settings are dirty already, and nothing is compared. The readback itself
+returns `OK` with the value of the sensor. These calls read such a word without
+being asked for it:
+
+- a readiness check of a pending one-shot (CONFIGURATION),
+- a read of the newest sample that gave two zero words: darkness gives them, and
+  so does a restarted sensor. The driver reads the first register whose setting
+  differs from its reset value. If all settings equal the reset values, nothing
+  can tell the two apart and no transfer is made. Read jobs count this transfer,
+- the end of the wait in continuous mode, before `TIMEOUT`. A read job sends
+  nothing after its limit, so call `readConfiguration()` after its `TIMEOUT`.
+
+A restart between two one-shots stays unseen. The next trigger writes
+CONFIGURATION, so the light is right, but thresholds and INT settings have their
+reset values.
+
+A plain failed write only marks the settings dirty and refuses no read. Each
+sample holds its own exponent, so its lux value does not depend on a setting.
+
+## SMBus Alert Response
+
+`readAlertResponse()` reads one byte from address 0x0C through the optional
+`Config::i2cRead` callback. TI SBOS993A §8.5.2.4: the sensor answers only with
+`InterruptLatch::LATCHED`. It sends its address and FLAG_H as the last bit, and
+lets INT go. FLAG_H and FLAG_L stay. If several devices answer, the lowest
+address wins and the others keep the line low, so repeat the call until the line
+is released. The answer proves nothing about this sensor, so health and settings
+stay. `INVALID_CONFIG` means that the callback is missing.
 
 ## Transport Status
 
@@ -193,7 +239,8 @@ read and discard samples for one conversion time, or measure in power-down
 with `startConversion()` after the setter. In one frame of `readBurst()` the
 history slots can come from before a change in the same way.
 
-A failed `recover()` preserves the counter and cached sample. A new binding,
+A `recover()` that fails before its readback preserves the counter and cached
+sample. A new binding,
 reset or successful recovery starts a new sequence so the first conversion
 after a possible external reset can reuse the previous counter. If no reset
 occurred, a retained flag and result can therefore repeat across successful
@@ -258,11 +305,10 @@ or general-call reset invalidates the burst assumption. Synchronous reads
 then use individual register transactions. Poll block jobs require readback
 or reapplication before they can run.
 
-The application must serialize register ownership. After external changes,
-`readIntConfiguration()` refreshes only the observed framing bit.
-Use `recover()` to restore the full desired configuration after an external
-reset or unexpected register changes.
-The driver does not add a redundant configuration read to every data transfer
+The application must serialize register ownership. A readback that shows an
+external change ends the trust in all settings. Use `recover()` to restore the
+full desired configuration after an external reset or unexpected register
+changes. The driver does not add a configuration read to every data transfer
 or claim to exclude an asynchronous power fault during a transfer.
 
 With burst disabled, a pair takes three reads in LSB/CRC, MSB, LSB/CRC

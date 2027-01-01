@@ -27,7 +27,8 @@ enum class Err : uint8_t {
   I2C_BUS,               ///< I2C bus or arbitration error.
   OFFLINE,               ///< The adapter refused access. The driver itself never returns it.
   NOT_BOUND,             ///< No validated transport/configuration is bound.
-  CANCELLED              ///< Poll-chunked operation was cancelled by the caller.
+  CANCELLED,             ///< Poll-chunked operation was cancelled by the caller.
+  CONFIG_UNKNOWN         ///< The sensor may have lost its settings. Call recover().
 };
 
 /// Return a stable library-owned name for an error code.
@@ -54,6 +55,7 @@ constexpr const char* errorName(Err err) {
     case Err::OFFLINE: return "OFFLINE";
     case Err::NOT_BOUND: return "NOT_BOUND";
     case Err::CANCELLED: return "CANCELLED";
+    case Err::CONFIG_UNKNOWN: return "CONFIG_UNKNOWN";
   }
   return "UNKNOWN";
 }

@@ -169,6 +169,7 @@ static constexpr float RANGE_FULL_SCALE_LUX_SOT_5X3[] = {
 
 static constexpr uint8_t GENERAL_CALL_ADDRESS = 0x00;
 static constexpr uint8_t GENERAL_CALL_RESET = 0x06;
+static constexpr uint8_t ALERT_RESPONSE_ADDRESS = 0x0C;  ///< SMBus alert response.
 static constexpr uint8_t SAMPLE_COUNT_MODULO = 16;
 static constexpr uint8_t SAMPLE_SLOT_COUNT = 4;
 static constexpr uint8_t BUS_TIMEOUT_MS = 28;

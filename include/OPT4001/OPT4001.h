@@ -176,6 +176,12 @@ struct SettingsSnapshot {
   bool bound = false;
 };
 
+/// Answer to one SMBus alert response read.
+struct AlertResponse {
+  uint8_t address = 0;              ///< 7-bit address of the device that answered.
+  bool aboveHighThreshold = false;  ///< Last bit of the answer. An OPT4001 sends FLAG_H.
+};
+
 /// OPT4001 driver class.
 ///
 /// Public methods are not internally synchronized and are not ISR-safe. Use one
@@ -191,10 +197,22 @@ struct SettingsSnapshot {
 /// passed. Look at a running wait at least once in 49.7 days minus 60 s, later
 /// the 32-bit time repeats. A call without its own time limit takes at most its
 /// number of transfers times Config::i2cTimeoutMs, plus the time by which the
-/// adapter can pass that limit: recover(), begin() and resetAndReapply() 5
-/// transfers, a setter of a CONFIGURATION or INT field 4, setThresholds() and
-/// getThresholds() 2, readSample() 2 and readBurst() 2, without burst mode 4
-/// and 10. readRegisters() needs one per register without burst mode.
+/// adapter can pass that limit: recover() 9 transfers, begin() and
+/// resetAndReapply() 5, a setter of a CONFIGURATION or INT field 4,
+/// setThresholds() and getThresholds() 2, readSample() and readBurst() 3,
+/// without burst mode 5 and 11. readRegisters() needs one per register without
+/// burst mode.
+///
+/// Settings of the sensor: every read of a threshold, CONFIGURATION or INT
+/// register is compared with the last settings. One difference ends the trust in
+/// all of them, as after invalidateDeviceState(). Such a read happens in
+/// recover(), in the readbacks, while a one-shot runs, after an all-zero result
+/// (also the value of a restarted sensor) and before TIMEOUT in continuous mode.
+/// A restart between two one-shots stays unseen: the trigger writes
+/// CONFIGURATION, so the light is right, but thresholds and INT settings have
+/// their reset values. If you need them, compare getThresholds() now and then.
+/// Settings that equal the reset values cannot show a restart. Then a restart
+/// during a measurement can give one false result of 0 lux.
 ///
 /// Calls that write to the chip. All registers are volatile: there is no wear,
 /// no write limit and no permanent function. A power cycle restores the reset
@@ -306,21 +324,46 @@ public:
   Status probe();
   /// Attempt recovery using tracked Device ID readback and config re-apply.
   /// Transport failures and Device ID mismatches update health counters. Use
-  /// this after OFFLINE state or suspected dirty hardware/cache state from raw
-  /// writes, partial multi-register application, brownout, or external reset.
-  /// Success re-applies cached configuration, clears dirty config state, and
-  /// returns to `READY`. Success starts a new counter sequence to support
-  /// external resets. Failure preserves duplicate detection.
+  /// this after CONFIG_UNKNOWN, OFFLINE or suspected dirty hardware/cache state
+  /// from raw writes, partial multi-register application, brownout, or external
+  /// reset. Writes the settings of the last successful call and reads all four
+  /// registers back. Success clears dirty config state, returns to `READY` and
+  /// starts a new counter sequence to support external resets. A failure before
+  /// the readback preserves duplicate detection. If the readback fails or finds
+  /// another value, the sensor state is lost as after invalidateDeviceState().
   Status recover();
+  /// Tell the driver that the sensor may have lost or changed its settings,
+  /// without I2C. Call it after a power loss, brown-out or reset of the sensor,
+  /// also after a general call reset by another bus user. Cached samples, a
+  /// pending one-shot and the counter baseline are dropped. Starts and sample
+  /// reads return CONFIG_UNKNOWN without I2C until recover(), resetAndReapply()
+  /// or a setter that writes all four registers succeeds. Readbacks, raw access,
+  /// probe() and powerDown() stay open. The desired settings stay.
+  /// @return OK, NOT_INITIALIZED, or BUSY during a poll job: end or cancel it first.
+  Status invalidateDeviceState();
   /// Perform the documented general-call reset (address 0x00, data 0x06).
   /// This is bus-wide and leaves the driver in
   /// `UNINIT` state on success. All reset paths return the transport error on
-  /// uncertain delivery. They keep desired settings, mark them dirty and drop
-  /// measurement state and burst framing. Fully reapply before fresh reads.
+  /// uncertain delivery. They keep desired settings, mark them dirty and lose
+  /// the sensor state as after invalidateDeviceState(). Call that on every other
+  /// OPT4001 object of the bus and recover the other devices too.
   Status softReset();
   /// General-call reset followed by re-applying the cached configuration.
   /// See softReset() for uncertain delivery.
   Status resetAndReapply();
+  /// Ask the bus which device holds its latched alert line, with an SMBus alert
+  /// response (TI SBOS993A section 8.5.2.4). It needs Config::i2cRead,
+  /// InterruptLatch::LATCHED and the threshold function of INT. The asserting
+  /// device with the lowest address answers and releases its line, so the answer
+  /// can come from another device than this one. Repeat it until the line is
+  /// released. FLAGS, settings and conversions stay, and the transfer does not
+  /// count in the health data. One transfer.
+  /// @param[out] out The answer; unchanged on failure.
+  /// @return OK; NOT_INITIALIZED; BUSY during a poll job; INVALID_CONFIG without
+  ///         the callback; otherwise the callback status. No device answers when
+  ///         no alert is latched. Only an adapter that can prove it reports
+  ///         I2C_NACK_ADDR.
+  Status readAlertResponse(AlertResponse& out);
   Status readDeviceId(uint16_t& value);
   Status readDeviceId(DeviceIdInfo& out);
   Status getSettings(SettingsSnapshot& out) const;
@@ -379,6 +422,8 @@ public:
   /// ready. Use `pollBusy()` to distinguish an active job from idle state.
   /// Clock selection follows tick(). Read jobs return TIMEOUT after
   /// 4 * getOneShotBudgetMs(ONE_SHOT_FORCED_AUTO) + 1000 ms from first poll().
+  /// A continuous mode that gives no new samples ends the same way. Read
+  /// CONFIGURATION then: a restarted sensor is found by that read.
   /// The deadline is checked before each transfer. An in-flight transfer may
   /// finish late. Gates, retries and samples use time after the relevant I2C.
   /// A successful probe with no result delays retry by max(1, conversionTimeMs / 16) ms.
@@ -424,6 +469,8 @@ public:
   /// the wait without a result. A poll read job returns MEASUREMENT_NOT_READY.
   /// Without a pending shot the first probe uses clear-on-read FLAGS after
   /// the gate. Later counter probes preserve FLAGS. INT is only a hint.
+  /// Returns CONFIG_UNKNOWN after the sensor state is lost, see
+  /// invalidateDeviceState() and the class text.
   /// A wait has the limit of startConversion() and then returns TIMEOUT once. In
   /// continuous mode it counts from the last fresh sample or setting, and the
   /// driver must also have looked 16 times in a row without a new counter.
@@ -434,7 +481,7 @@ public:
   /// @param[out] ready True when evidence permits a frame read. A retained
   /// flag can still yield MEASUREMENT_NOT_READY if the frame is a duplicate.
   /// @return Status::Ok() with ready=false when no sample is ready; transport
-  /// errors and TIMEOUT are returned
+  /// errors, TIMEOUT and CONFIG_UNKNOWN are returned
   Status conversionReady(bool& ready);
   /// Convenience readiness check with the same clock/FLAGS behavior as the
   /// Status-returning overload. Transport/poll errors are collapsed to false.
@@ -443,6 +490,7 @@ public:
   /// the latest register contents and may return the same sample repeatedly.
   /// Callers that need newly completed conversions should use readSample(),
   /// tryReadFreshSample(), or readFreshBlocking().
+  /// Two zero words stand there until the first measurement has ended.
   /// A split pair that changes during the read returns MEASUREMENT_NOT_READY.
   /// Invalid exponents always return CRC_ERROR, regardless of verifyCrc, with
   /// raw fields preserved, adcCodes = 0, and lux = NaN. crcValid still reports
@@ -772,6 +820,7 @@ private:
     READ_DEVICE_ID,
     WAIT_READY,
     READ_BURST_BLOCK,
+    CHECK_RESTART,
     WRITE_RESET,
     WRITE_THRESHOLD_L,
     WRITE_THRESHOLD_H,
@@ -810,6 +859,7 @@ private:
   Status _applyConfig(const Threshold& low, const Threshold& high);
   Status _startReadJob(PollJob job);
   Status _pollReadJob(uint8_t& remainingInstructions);
+  Status _finishReadJob();
   Status _pollConfigJob(uint8_t& remainingInstructions);
   Status _pollResetAndReapplyJob(uint8_t& remainingInstructions);
   Status _finishPollJob(const Status& st);
@@ -827,6 +877,10 @@ private:
   Status _checkOneShotStart();
   void _recordOneShot(Mode mode, bool unproven);
   void _observeRegister(uint8_t reg, uint16_t value);
+  bool _expectedSetting(uint8_t reg, uint16_t& value) const;
+  uint8_t _restartCheckRegister(const Sample& sample) const;
+  Status _checkRestart(const Sample& sample);
+  void _loseDeviceState(const Status& cause);
   void _captureReadinessFromFlags(uint16_t raw);
   void _finishApplyConfig();
   void _markHardwareConfigDirty(const Status& st);
@@ -861,7 +915,7 @@ private:
   bool _hardwareConfigDirty = false;
   Status _hardwareConfigDirtyError = Status::Ok();
   bool _hwBurstEnabled = false;
-  bool _resetUncertain = false;
+  bool _deviceStateLost = false;  // The settings in the chip are unknown.
   uint32_t _hostMs = 0;
   bool _timeBaseValid = false;
 
@@ -903,6 +957,7 @@ private:
   uint8_t _pollWritesApplied = 0;
   bool _pollResetApplied = false;
   bool _pollExecuting = false;
+  Status _pollReadStatus = Status::Ok();
   uint32_t _pollReadStartMs = 0;
   bool _pollReadDeadlineArmed = false;
 };

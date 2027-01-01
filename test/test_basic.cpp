@@ -531,6 +531,7 @@ void test_error_names_are_complete_and_stable() {
   TEST_ASSERT_EQUAL_STRING("I2C_BUS", errorName(Err::I2C_BUS));
   TEST_ASSERT_EQUAL_STRING("OFFLINE", toString(Err::OFFLINE));
   TEST_ASSERT_EQUAL_STRING("NOT_BOUND", errorName(Err::NOT_BOUND));
+  TEST_ASSERT_EQUAL_STRING("CONFIG_UNKNOWN", errorName(Err::CONFIG_UNKNOWN));
   TEST_ASSERT_EQUAL_STRING("CANCELLED", toString(Err::CANCELLED));
   TEST_ASSERT_EQUAL_STRING("UNKNOWN", errorName(static_cast<Err>(0xFF)));
   TEST_ASSERT_EQUAL_STRING("UNINIT", driverStateName(DriverState::UNINIT));
@@ -4934,12 +4935,12 @@ void test_raw_burst_writes_and_readback_control_transaction_framing() {
   bus.registers[cmd::REG_INT_CONFIGURATION] = burstOff;
   uint16_t raw = 0;
   TEST_ASSERT_TRUE(dev.readIntConfiguration(raw).ok());
+  TEST_ASSERT_TRUE(dev.readLatestSample(sample).is(Err::CONFIG_UNKNOWN));
   readsBefore = bus.readCalls;
-  TEST_ASSERT_TRUE(dev.readLatestSample(sample).ok());
-  TEST_ASSERT_EQUAL_UINT32(readsBefore + 3U, bus.readCalls);
+  TEST_ASSERT_TRUE(dev.readRegisters(cmd::REG_RESULT, bytes, 4U).ok());
+  TEST_ASSERT_EQUAL_UINT32(readsBefore + 2U, bus.readCalls);
   TEST_ASSERT_EQUAL_UINT32(2U, bus.readLengths[readsBefore]);
   TEST_ASSERT_EQUAL_UINT32(2U, bus.readLengths[readsBefore + 1U]);
-  TEST_ASSERT_EQUAL_UINT32(2U, bus.readLengths[readsBefore + 2U]);
 }
 
 void test_failed_burst_write_invalidates_framing_until_reapply() {
@@ -5590,7 +5591,7 @@ void test_drv001_uncertain_reset_discards_measurement_state() {
         }
         TEST_ASSERT_EQUAL_INT32(-24, st.detail);
         TEST_ASSERT_EQUAL_HEX16(0, bus.registers[1]);
-        TEST_ASSERT_TRUE(dev.readSample(sample).is(Err::MEASUREMENT_NOT_READY));
+        TEST_ASSERT_TRUE(dev.readSample(sample).is(Err::CONFIG_UNKNOWN));
         assertHardwareConfigDirty(dev, true);
         assertHardwareConfigDirtyError(dev, st);
         TEST_ASSERT_FALSE(dev._lastFreshCounterValid || dev._conversionReady ||
@@ -5604,8 +5605,8 @@ void test_drv001_uncertain_reset_discards_measurement_state() {
         TEST_ASSERT_EQUAL_HEX16(4, raw);
         TEST_ASSERT_FALSE(dev.conversionReady());
         BurstFrame frame;
-        TEST_ASSERT_TRUE(dev.readBurst(frame).is(Err::MEASUREMENT_NOT_READY));
-        TEST_ASSERT_TRUE(dev.startReadSample().is(Err::MEASUREMENT_NOT_READY));
+        TEST_ASSERT_TRUE(dev.readBurst(frame).is(Err::CONFIG_UNKNOWN));
+        TEST_ASSERT_TRUE(dev.startReadSample().is(Err::CONFIG_UNKNOWN));
         assertHardwareConfigDirtyError(dev, st);
         TEST_ASSERT_TRUE(dev.recover().ok());
         assertHardwareConfigDirty(dev, false);
@@ -5635,7 +5636,7 @@ void test_drv001_uncertain_reset_offline_and_cached_ready() {
   TEST_ASSERT_TRUE(dev.hardwareConfigDirty());
   const uint32_t reads = bus.readCalls;
   Sample sample;
-  TEST_ASSERT_TRUE(dev.readSample(sample).is(Err::MEASUREMENT_NOT_READY));
+  TEST_ASSERT_TRUE(dev.readSample(sample).is(Err::CONFIG_UNKNOWN));
   TEST_ASSERT_EQUAL_UINT32(reads, bus.readCalls);
   TEST_ASSERT_TRUE(dev.recover().ok());
 }
@@ -5943,6 +5944,7 @@ void test_drv005_fifo_gate_starts_after_staged_write() {
         for (int i = 0; i < 5 && dev.pollBusy(); ++i) dev.poll(0, budget);
         TEST_ASSERT_TRUE(dev.lastPollStatus().ok());
         const uint32_t written = bus.nowMs;
+        seedSample(bus, 0, 0, 0x12345, 1);
         TEST_ASSERT_EQUAL_HEX8(0x0A, bus.writeFirstBytes[bus.writeCalls - 1]);
         if (cached) {
           Flags flags;
@@ -6976,6 +6978,7 @@ void test_command_table_matches_the_data_sheet() {
   CONSTANT(MICRO_LUX_NUMERATOR_SOT_5X3, 4375U, "8.4.5");
   CONSTANT(GENERAL_CALL_ADDRESS, 0x00U, "8.5.2.3");
   CONSTANT(GENERAL_CALL_RESET, 0x06U, "8.5.2.3");
+  CONSTANT(ALERT_RESPONSE_ADDRESS, 0x0CU, "8.5.2.4");
   CONSTANT(SAMPLE_COUNT_MODULO, 16U, "8.3.3.1");
   CONSTANT(SAMPLE_SLOT_COUNT, 4U, "8.3.4");
   CONSTANT(BUS_TIMEOUT_MS, 28U, "8.5.1");
@@ -6996,6 +6999,463 @@ void test_command_table_matches_the_data_sheet() {
   TEST_ASSERT_EQUAL_UINT8(3, static_cast<uint8_t>(FaultCount::FAULTS_8));
   TEST_ASSERT_EQUAL_UINT8(3, static_cast<uint8_t>(IntConfig::FIFO_FULL));
   TEST_ASSERT_EQUAL_UINT8(12, static_cast<uint8_t>(Range::AUTO));
+}
+
+// ===== Lost sensor state, restart check, SMBus alert response =====
+
+enum class ReadPath { SAMPLE, LATEST, SLOT, BURST, SAMPLE_JOB, BURST_JOB, COUNT };
+
+static Status readByPath(OPT4001::OPT4001& dev, ReadPath path, Sample& out) {
+  BurstFrame frame;
+  Status st;
+  switch (path) {
+    case ReadPath::SAMPLE: return dev.readSample(out);
+    case ReadPath::LATEST: return dev.readLatestSample(out);
+    case ReadPath::SLOT: return dev.readSampleSlot(0, out);
+    case ReadPath::BURST:
+      st = dev.readBurst(frame);
+      if (st.ok()) out = frame.newest;
+      return st;
+    default: break;
+  }
+  st = path == ReadPath::SAMPLE_JOB ? dev.startReadSample() : dev.startReadBurst();
+  if (st.inProgress()) st = dev.poll(0, 255);
+  if (!st.ok()) return st;
+  if (path == ReadPath::SAMPLE_JOB) return dev.getLastSample(out);
+  st = dev.getLastBurst(frame);
+  out = frame.newest;
+  return st;
+}
+
+// Every call that needs the settings is refused without a transfer.
+static void checkStateIsLost(OPT4001::OPT4001& dev, FakeBus& bus) {
+  const uint32_t transfers = bus.readCalls + bus.writeCalls;
+  Sample sample;
+  sample.resultReg = 0xCAFE;
+  for (int path = 0; path < static_cast<int>(ReadPath::COUNT); ++path) {
+    TEST_ASSERT_TRUE(readByPath(dev, static_cast<ReadPath>(path), sample).is(Err::CONFIG_UNKNOWN));
+  }
+  TEST_ASSERT_TRUE(dev.readSampleSlot(3, sample).is(Err::CONFIG_UNKNOWN));
+  TEST_ASSERT_TRUE(dev.readBlocking(sample, 10).is(Err::CONFIG_UNKNOWN));
+  TEST_ASSERT_EQUAL_HEX16(0xCAFE, sample.resultReg);
+  bool ready = true;
+  TEST_ASSERT_TRUE(dev.conversionReady(ready).is(Err::CONFIG_UNKNOWN));
+  TEST_ASSERT_FALSE(ready);
+  if (dev.getMode() == Mode::POWER_DOWN) {
+    TEST_ASSERT_TRUE(dev.startConversion().is(Err::CONFIG_UNKNOWN));
+    TEST_ASSERT_TRUE(dev.writeConfiguration(0x3228).is(Err::CONFIG_UNKNOWN));
+  }
+  dev.tick(bus.nowMs);
+  TEST_ASSERT_EQUAL_UINT32(transfers, bus.readCalls + bus.writeCalls);
+  TEST_ASSERT_TRUE(dev.hardwareConfigDirty());
+  TEST_ASSERT_FALSE(dev.hasSample());
+}
+
+void test_invalidate_device_state_refuses_until_a_full_apply() {
+  FakeBus bus;
+  OPT4001::OPT4001 dev;
+  TEST_ASSERT_TRUE(dev.invalidateDeviceState().is(Err::NOT_INITIALIZED));
+  for (Mode mode : {Mode::POWER_DOWN, Mode::CONTINUOUS}) {
+    for (int way = 0; way < 6; ++way) {
+      bus = FakeBus();
+      Config cfg = makeConfig(bus);
+      cfg.mode = mode;
+      TEST_ASSERT_TRUE(dev.begin(cfg).ok());
+      if (mode == Mode::POWER_DOWN) TEST_ASSERT_TRUE(dev.startConversion().inProgress());
+      bus.nowMs += 101;
+      seedSample(bus, 0, 0, 0x12345, 5);
+      TEST_ASSERT_TRUE(dev.startReadSample().inProgress());
+      TEST_ASSERT_TRUE(dev.invalidateDeviceState().is(Err::BUSY));
+      TEST_ASSERT_TRUE(dev.poll(0, 255).ok());
+      assertHardwareConfigDirty(dev, false);
+
+      const uint32_t transfers = bus.readCalls + bus.writeCalls;
+      TEST_ASSERT_TRUE(dev.invalidateDeviceState().ok());
+      TEST_ASSERT_EQUAL_UINT32(transfers, bus.readCalls + bus.writeCalls);
+      TEST_ASSERT_TRUE(dev.hardwareConfigDirtyError().is(Err::CONFIG_UNKNOWN));
+      TEST_ASSERT_TRUE(dev.getMode() == mode);
+      checkStateIsLost(dev, bus);
+
+      // These prove nothing about the other registers and stay open.
+      const Threshold low{1, 2}, high{3, 4};
+      TEST_ASSERT_TRUE(dev.setThresholds(low, high).ok());
+      TEST_ASSERT_TRUE(dev.writeConfiguration(mode == Mode::CONTINUOUS ? 0x3238 : 0x3208).ok());
+      uint16_t raw = 0;
+      // Without trust in the burst bit every register has its own transfer.
+      const uint32_t reads = bus.readCalls;
+      uint8_t block[4];
+      TEST_ASSERT_TRUE(dev.readRegisters(0x08, block, 4).ok());
+      TEST_ASSERT_EQUAL_UINT32(reads + 2, bus.readCalls);
+      TEST_ASSERT_TRUE(dev.probe().ok() && dev.readIntConfiguration(raw).ok());
+      bus.registers[0x0C] = 4;
+      TEST_ASSERT_TRUE(dev.readFlagsRaw(raw).ok());
+      SettingsSnapshot snapshot;
+      TEST_ASSERT_TRUE(dev.getSettings(snapshot).ok());
+      TEST_ASSERT_FALSE(snapshot.conversionReady);
+      bus.nowMs += 101;
+      checkStateIsLost(dev, bus);
+
+      Status st;
+      if (way == 0) st = dev.recover();
+      if (way == 1) st = dev.resetAndReapply();
+      if (way == 2) st = dev.setMode(mode);
+      if (way == 3) st = dev.configureMeasurement(Range::AUTO, ConversionTime::MS_100, mode);
+      if (way == 4) {
+        TEST_ASSERT_TRUE(dev.startConfigureMeasurement(Range::AUTO, ConversionTime::MS_100, mode)
+                             .inProgress());
+        st = dev.poll(0, 255);
+      }
+      if (way == 5) {
+        TEST_ASSERT_TRUE(dev.startResetAndReapply().inProgress());
+        st = dev.poll(0, 255);
+      }
+      TEST_ASSERT_TRUE(st.ok());
+      assertHardwareConfigDirty(dev, false);
+      TEST_ASSERT_EQUAL_HEX16(0x1002, bus.registers[8]);
+      // The sensor can have restarted: the old counter value counts as new.
+      if (mode == Mode::POWER_DOWN) TEST_ASSERT_TRUE(dev.startConversion().inProgress());
+      bus.nowMs += 101;
+      seedSample(bus, 0, 0, 0x12345, 5);
+      Sample sample;
+      TEST_ASSERT_TRUE(dev.readSample(sample).ok());
+    }
+  }
+  TEST_ASSERT_TRUE(dev.invalidateDeviceState().ok());
+  TEST_ASSERT_TRUE(dev.powerDown().ok());
+  checkStateIsLost(dev, bus);
+}
+
+// One setting that differs ends the trust in all of them (D11).
+void test_readback_that_differs_ends_the_trust() {
+  const struct { uint8_t reg; uint16_t own, other; } rows[] = {
+      {0x08, 0x0000, 0x0001}, {0x09, 0xBFFF, 0xBFFE}, {0x0A, 0x3208, 0x3209},
+      {0x0A, 0x3208, 0x3238}, {0x0B, 0x8011, 0x8010}, {0x0B, 0x8011, 0x8001}};
+  for (const auto& row : rows) {
+    for (int path = 0; path < 3; ++path) {
+      FakeBus bus;
+      OPT4001::OPT4001 dev;
+      TEST_ASSERT_TRUE(dev.begin(makeConfig(bus)).ok());
+      for (bool changed : {false, true}) {
+        TEST_ASSERT_EQUAL_HEX16(row.own, bus.registers[row.reg]);
+        if (changed) bus.registers[row.reg] = row.other;
+        const uint16_t expected = changed ? row.other : row.own;
+        uint16_t value = 0;
+        if (path == 0) TEST_ASSERT_TRUE(dev.readRegister16(row.reg, value).ok());
+        if (path == 1) {
+          if (row.reg == 0x0A) TEST_ASSERT_TRUE(dev.readConfiguration(value).ok());
+          if (row.reg == 0x0B) TEST_ASSERT_TRUE(dev.readIntConfiguration(value).ok());
+          Threshold low, high;
+          if (row.reg < 0x0A) {
+            TEST_ASSERT_TRUE(dev.getThresholds(low, high).ok());
+            value = packThresholdForTest(row.reg == 8 ? low : high);
+          }
+        }
+        if (path == 2) {
+          uint8_t block[26] = {};
+          TEST_ASSERT_TRUE(dev.readRegisters(0, block, sizeof(block)).ok());
+          value = static_cast<uint16_t>((block[2 * row.reg] << 8) | block[2 * row.reg + 1]);
+        }
+        TEST_ASSERT_EQUAL_HEX16(expected, value);
+        assertHardwareConfigDirty(dev, changed);
+      }
+      TEST_ASSERT_TRUE(dev.hardwareConfigDirtyError().is(Err::CONFIG_UNKNOWN));
+      TEST_ASSERT_EQUAL_INT32(row.reg, dev.hardwareConfigDirtyError().detail);
+      checkStateIsLost(dev, bus);
+      TEST_ASSERT_TRUE(dev.recover().ok());
+      TEST_ASSERT_EQUAL_HEX16(row.own, bus.registers[row.reg]);
+      assertHardwareConfigDirty(dev, false);
+    }
+  }
+}
+
+void test_running_one_shot_and_raw_writes_are_no_restart() {
+  FakeBus bus;
+  OPT4001::OPT4001 dev;
+  TEST_ASSERT_TRUE(dev.begin(makeConfig(bus)).ok());
+  uint16_t value = 0;
+  for (Mode mode : {Mode::ONE_SHOT, Mode::ONE_SHOT_FORCED_AUTO}) {
+    TEST_ASSERT_TRUE(dev.startConversion(mode).inProgress());
+    TEST_ASSERT_TRUE(dev.readConfiguration(value).ok());
+    TEST_ASSERT_EQUAL_HEX16(mode == Mode::ONE_SHOT ? 0x3228 : 0x3218, value);
+    assertHardwareConfigDirty(dev, false);
+    bus.nowMs += 102;
+    TEST_ASSERT_TRUE(dev.conversionReady());
+  }
+  // The application changed the register itself: reads go on.
+  TEST_ASSERT_TRUE(dev.writeRegister16(0x08, 0x1234).ok());
+  TEST_ASSERT_TRUE(dev.readRegister16(0x08, value).ok());
+  TEST_ASSERT_TRUE(dev.hardwareConfigDirtyError().ok());
+  Sample sample;
+  TEST_ASSERT_TRUE(dev.readLatestSample(sample).ok());
+
+  Config cfg = makeConfig(bus);
+  cfg.mode = Mode::CONTINUOUS;
+  TEST_ASSERT_TRUE(dev.begin(cfg).ok());
+  TEST_ASSERT_TRUE(dev.readConfiguration(value).ok());
+  assertHardwareConfigDirty(dev, false);
+  bus.registers[0x0A] = 0x3208;  // Back in power-down.
+  TEST_ASSERT_TRUE(dev.readConfiguration(value).ok());
+  checkStateIsLost(dev, bus);
+}
+
+// Two zero words come from darkness or from a restarted sensor.
+void test_zero_result_is_checked_for_a_restart() {
+  for (int path = 0; path < static_cast<int>(ReadPath::COUNT); ++path) {
+    for (bool burst : {false, true}) {
+      if (!burst && path >= static_cast<int>(ReadPath::SAMPLE_JOB)) continue;
+      // The setting that differs from its reset value, as the register that shows it. 0: none.
+      for (uint8_t reg : {0x08, 0x09, 0x0A, 0x0B, 0x00}) {
+        if (!burst && (reg == 0x0B || reg == 0x00)) continue;
+        for (bool restart : {false, true}) {
+          FakeBus bus;
+          Config cfg = makeConfig(bus);
+          cfg.burstMode = burst;
+          cfg.i2cWriteRead = failOneRead;
+          g_failReadCall = 0;
+          if (reg == 0x08) cfg.lowThreshold = Threshold{1, 2};
+          if (reg == 0x09) cfg.highThreshold = Threshold{1, 2};
+          if (reg == 0x0A) cfg.range = Range::RANGE_1;
+          if (reg == 0x0B) cfg.intConfig = IntConfig::EVERY_CONVERSION;
+          OPT4001::OPT4001 dev;
+          TEST_ASSERT_TRUE(dev.begin(cfg).ok());
+          TEST_ASSERT_TRUE(dev.startConversion().inProgress());
+          bus.nowMs += 101;
+          TEST_ASSERT_TRUE(dev.conversionReady());
+          if (restart) {
+            const uint32_t now = bus.nowMs;
+            bus.resetToDefaults();
+            bus.nowMs = now;
+          }
+          const uint32_t reads = bus.readCalls;
+          const uint32_t frame = burst ? 1 : path == static_cast<int>(ReadPath::BURST) ? 9 : 3;
+          Sample sample;
+          sample.resultReg = 0xCAFE;
+          if (reg != 0) {  // A broken check gives nothing away and can be repeated.
+            g_failReadCall = reads + frame + 1;
+            TEST_ASSERT_TRUE(readByPath(dev, static_cast<ReadPath>(path), sample).is(Err::I2C_BUS));
+            TEST_ASSERT_EQUAL_HEX16(0xCAFE, sample.resultReg);
+            TEST_ASSERT_EQUAL_UINT32(reads + frame + 1, bus.readCalls);
+            TEST_ASSERT_EQUAL_HEX8(reg, bus.readRegs[reads + frame]);
+          }
+          const Status st = readByPath(dev, static_cast<ReadPath>(path), sample);
+          if (reg == 0) {  // Nothing can show it, and no transfer is wasted.
+            TEST_ASSERT_TRUE(st.ok());
+            TEST_ASSERT_EQUAL_UINT32(reads + frame, bus.readCalls);
+          } else if (restart) {
+            TEST_ASSERT_TRUE(st.is(Err::CONFIG_UNKNOWN));
+            TEST_ASSERT_EQUAL_HEX16(0xCAFE, sample.resultReg);
+            checkStateIsLost(dev, bus);
+          } else {
+            TEST_ASSERT_TRUE(st.ok());
+            TEST_ASSERT_EQUAL_UINT32(0, sample.adcCodes);
+            assertHardwareConfigDirty(dev, false);
+          }
+        }
+      }
+    }
+  }
+}
+
+void test_read_job_counts_the_restart_check() {
+  FakeBus bus;
+  Config cfg = makeConfig(bus);
+  cfg.range = Range::RANGE_1;
+  OPT4001::OPT4001 dev;
+  TEST_ASSERT_TRUE(dev.begin(cfg).ok());
+  // One word that is not zero needs no check.
+  Sample sample;
+  for (uint8_t reg : {0, 1}) {
+    bus.registers[reg] = 0x0100;
+    const uint32_t reads = bus.readCalls;
+    (void)dev.readLatestSample(sample);
+    TEST_ASSERT_EQUAL_UINT32(reads + 1, bus.readCalls);
+    bus.registers[reg] = 0;
+  }
+  TEST_ASSERT_TRUE(dev.startConversion().inProgress());
+  bus.nowMs += 101;
+  TEST_ASSERT_TRUE(dev.startReadBurst().inProgress());
+  const uint8_t regs[] = {0x0A, 0x00, 0x0A};
+  for (uint8_t i = 0; i < 3; ++i) {
+    const uint32_t reads = bus.readCalls;
+    TEST_ASSERT_TRUE(dev.poll(0, 0).inProgress());
+    TEST_ASSERT_EQUAL_UINT32(reads, bus.readCalls);
+    BurstFrame frame;
+    TEST_ASSERT_TRUE(dev.getLastBurst(frame).is(Err::MEASUREMENT_NOT_READY));
+    TEST_ASSERT_TRUE(dev.poll(0, 1).is(i < 2 ? Err::IN_PROGRESS : Err::OK));
+    TEST_ASSERT_EQUAL_UINT32(reads + 1, bus.readCalls);
+    TEST_ASSERT_EQUAL_HEX8(regs[i], bus.readRegs[reads]);
+  }
+  BurstFrame frame;
+  TEST_ASSERT_TRUE(dev.getLastBurst(frame).ok());
+}
+
+void test_restart_in_continuous_mode_is_found() {
+  for (uint8_t counter : {7, 0}) {
+    FakeBus bus;
+    Config cfg = makeConfig(bus);
+    cfg.mode = Mode::CONTINUOUS;
+    OPT4001::OPT4001 dev;
+    TEST_ASSERT_TRUE(dev.begin(cfg).ok());
+    bus.nowMs += 101;
+    seedSample(bus, 0, 0, 0x12345, counter);
+    Sample sample;
+    TEST_ASSERT_TRUE(dev.readSample(sample).ok());
+    const uint32_t now = bus.nowMs;
+    bus.resetToDefaults();
+    bus.nowMs = now;
+    // Counter 0 after the restart looks new, or like the last sample. Then no new one comes.
+    Status st = Status::Error(Err::MEASUREMENT_NOT_READY, "");
+    int looks = 0;
+    for (; st.is(Err::MEASUREMENT_NOT_READY) && looks < 100; ++looks) {
+      bus.nowMs += 100;
+      st = dev.readSample(sample);
+    }
+    TEST_ASSERT_TRUE(st.is(Err::CONFIG_UNKNOWN));
+    TEST_ASSERT_EQUAL_INT(counter == 0 ? 16 : 1, looks);
+    TEST_ASSERT_EQUAL_UINT32(0x12345, sample.mantissa);
+    checkStateIsLost(dev, bus);
+    TEST_ASSERT_TRUE(dev.recover().ok());
+    TEST_ASSERT_EQUAL_HEX16(0x3238, bus.registers[0x0A]);
+  }
+}
+
+void test_restart_during_a_one_shot_is_found_by_the_mode_check() {
+  FakeBus bus;
+  Config cfg = makeConfig(bus);
+  cfg.range = Range::RANGE_1;
+  OPT4001::OPT4001 dev;
+  TEST_ASSERT_TRUE(dev.begin(cfg).ok());
+  TEST_ASSERT_TRUE(dev.startConversion().inProgress());
+  bus.nowMs += 101;
+  bus.resetToDefaults();
+  bool ready = true;
+  TEST_ASSERT_TRUE(dev.conversionReady(ready).is(Err::CONFIG_UNKNOWN));
+  TEST_ASSERT_FALSE(ready);
+  checkStateIsLost(dev, bus);
+}
+
+static uint8_t g_deafReg = 0;
+static Status deafWrite(uint8_t addr, const uint8_t* data, size_t len, uint32_t timeoutMs,
+                        void* user) {
+  return data[0] == g_deafReg && len == 3 ? Status::Ok()
+                                          : fakeWrite(addr, data, len, timeoutMs, user);
+}
+
+void test_recover_reads_the_settings_back() {
+  for (uint8_t reg = 0x08; reg <= 0x0B; ++reg) {
+    FakeBus bus;
+    Config cfg = makeConfig(bus);
+    cfg.i2cWrite = deafWrite;
+    cfg.i2cWriteRead = failOneRead;
+    cfg.mode = Mode::CONTINUOUS;
+    cfg.lowThreshold = Threshold{1, 2};
+    cfg.highThreshold = Threshold{3, 4};
+    cfg.intConfig = IntConfig::EVERY_CONVERSION;
+    g_deafReg = 0;
+    g_failReadCall = 0;
+    OPT4001::OPT4001 dev;
+    TEST_ASSERT_TRUE(dev.begin(cfg).ok());
+    uint32_t reads = bus.readCalls, writes = bus.writeCalls;
+    TEST_ASSERT_TRUE(dev.recover().ok());
+    TEST_ASSERT_EQUAL_UINT32(reads + 5, bus.readCalls);
+    TEST_ASSERT_EQUAL_UINT32(writes + 4, bus.writeCalls);
+
+    bus.resetToDefaults();
+    g_deafReg = reg;
+    TEST_ASSERT_TRUE(dev.recover().is(Err::CONFIG_UNKNOWN));
+    TEST_ASSERT_EQUAL_INT32(reg, dev.hardwareConfigDirtyError().detail);
+    checkStateIsLost(dev, bus);
+    g_deafReg = 0;
+    g_failReadCall = bus.readCalls + 1 + (reg - 0x07);
+    TEST_ASSERT_TRUE(dev.recover().is(Err::I2C_BUS));
+    checkStateIsLost(dev, bus);
+    TEST_ASSERT_TRUE(dev.recover().ok());
+    assertHardwareConfigDirty(dev, false);
+  }
+}
+
+static uint8_t g_alertAnswer = 0;
+static uint32_t g_alertCalls = 0;
+static Status g_alertStatus = Status::Ok();
+static Status alertRead(uint8_t addr, uint8_t* rx, size_t len, uint32_t timeoutMs, void*) {
+  ++g_alertCalls;
+  TEST_ASSERT_EQUAL_HEX8(0x0C, addr);
+  TEST_ASSERT_EQUAL_UINT32(1, len);
+  TEST_ASSERT_EQUAL_UINT32(10, timeoutMs);
+  rx[0] = g_alertAnswer;
+  return g_alertStatus;
+}
+
+// Each value of the data sheet is accepted and stands in its field, others are refused.
+void test_every_documented_setting_value() {
+  FakeBus bus;
+  OPT4001::OPT4001 dev;
+  TEST_ASSERT_TRUE(dev.begin(makeConfig(bus)).ok());
+  const auto check = [&](uint8_t reg, uint8_t shift, uint16_t accepted, auto setter) {
+    for (uint8_t value = 0; value < 17; ++value) {
+      const uint16_t before = bus.registers[reg];
+      const Status st = setter(value);
+      if (((accepted >> value) & 1U) == 0U || value > 15U) {
+        TEST_ASSERT_TRUE(st.is(Err::INVALID_PARAM));
+        TEST_ASSERT_EQUAL_HEX16(before, bus.registers[reg]);
+      } else {
+        TEST_ASSERT_TRUE(st.ok());
+        const uint16_t mask = accepted == 0x3U ? 1U : accepted <= 0xFU ? 3U : 15U;
+        TEST_ASSERT_EQUAL_HEX16((before & ~(mask << shift)) | (value << shift), bus.registers[reg]);
+      }
+    }
+  };
+  check(0x0A, 0, 0x000F, [&](uint8_t v) { return dev.setFaultCount(static_cast<FaultCount>(v)); });
+  check(0x0A, 2, 0x0003,
+        [&](uint8_t v) { return dev.setInterruptPolarity(static_cast<InterruptPolarity>(v)); });
+  check(0x0A, 3, 0x0003, [&](uint8_t v) { return dev.setInterruptLatch(static_cast<InterruptLatch>(v)); });
+  check(0x0A, 4, 0x0009, [&](uint8_t v) { return dev.setMode(static_cast<Mode>(v)); });
+  check(0x0A, 6, 0x0FFF,
+        [&](uint8_t v) { return dev.setConversionTime(static_cast<ConversionTime>(v)); });
+  check(0x0A, 10, 0x11FF, [&](uint8_t v) { return dev.setRange(static_cast<Range>(v)); });
+  check(0x0B, 2, 0x000B, [&](uint8_t v) { return dev.setIntConfig(static_cast<IntConfig>(v)); });
+  check(0x0B, 4, 0x0003, [&](uint8_t v) { return dev.setIntDirection(static_cast<IntDirection>(v)); });
+  check(0x08, 12, 0xFFFF, [&](uint8_t v) { return dev.setThresholds(Threshold{v, 0}, Threshold{}); });
+  check(0x09, 12, 0xFFFF, [&](uint8_t v) { return dev.setThresholds(Threshold{}, Threshold{v, 0}); });
+  TEST_ASSERT_TRUE(dev.setThresholds(Threshold{0, 0x0FFF}, Threshold{15, 0x0FFF}).ok());
+  TEST_ASSERT_EQUAL_HEX16(0x0FFF, bus.registers[8]);
+  TEST_ASSERT_EQUAL_HEX16(0xFFFF, bus.registers[9]);
+  TEST_ASSERT_TRUE(dev.setThresholds(Threshold{0, 0x1000}, Threshold{}).is(Err::INVALID_PARAM));
+  TEST_ASSERT_TRUE(dev.setThresholds(Threshold{}, Threshold{0, 0x1000}).is(Err::INVALID_PARAM));
+}
+
+void test_alert_response() {
+  FakeBus bus;
+  Config cfg = makeConfig(bus);
+  OPT4001::OPT4001 dev;
+  AlertResponse out;
+  out.address = 0x7F;
+  g_alertCalls = 0;
+  TEST_ASSERT_TRUE(dev.readAlertResponse(out).is(Err::NOT_INITIALIZED));
+  TEST_ASSERT_TRUE(dev.begin(cfg).ok());
+  TEST_ASSERT_TRUE(dev.readAlertResponse(out).is(Err::INVALID_CONFIG));
+  cfg.i2cRead = alertRead;
+  TEST_ASSERT_TRUE(dev.begin(cfg).ok());
+  TEST_ASSERT_TRUE(dev.startResetAndReapply().inProgress());
+  TEST_ASSERT_TRUE(dev.readAlertResponse(out).is(Err::BUSY));
+  TEST_ASSERT_TRUE(dev.poll(0, 255).ok());
+  TEST_ASSERT_EQUAL_UINT32(0, g_alertCalls);
+
+  const uint32_t transfers = bus.readCalls + bus.writeCalls;
+  const uint32_t good = dev.totalSuccess();
+  g_alertStatus = Status::Error(Err::I2C_ERROR, "no answer", 7);
+  g_alertAnswer = 0x89;
+  TEST_ASSERT_TRUE(dev.readAlertResponse(out).is(Err::I2C_ERROR));
+  TEST_ASSERT_TRUE(out.address == 0x7F && !out.aboveHighThreshold);
+  g_alertStatus = Status::Ok();
+  TEST_ASSERT_TRUE(dev.readAlertResponse(out).ok());
+  TEST_ASSERT_TRUE(out.address == 0x44 && out.aboveHighThreshold);
+  g_alertAnswer = 0x8A;
+  TEST_ASSERT_TRUE(dev.readAlertResponse(out).ok());
+  TEST_ASSERT_TRUE(out.address == 0x45 && !out.aboveHighThreshold);
+  TEST_ASSERT_EQUAL_UINT32(transfers, bus.readCalls + bus.writeCalls);
+  TEST_ASSERT_TRUE(dev.state() == DriverState::READY && dev.totalFailures() == 0);
+  TEST_ASSERT_EQUAL_UINT32(good, dev.totalSuccess());
 }
 
 int main() {
@@ -7228,5 +7688,15 @@ int main() {
   RUN_TEST(test_two_sensors_do_not_influence_each_other);
   RUN_TEST(test_lux_units_have_literal_values);
   RUN_TEST(test_command_table_matches_the_data_sheet);
+  RUN_TEST(test_invalidate_device_state_refuses_until_a_full_apply);
+  RUN_TEST(test_readback_that_differs_ends_the_trust);
+  RUN_TEST(test_running_one_shot_and_raw_writes_are_no_restart);
+  RUN_TEST(test_zero_result_is_checked_for_a_restart);
+  RUN_TEST(test_read_job_counts_the_restart_check);
+  RUN_TEST(test_restart_in_continuous_mode_is_found);
+  RUN_TEST(test_restart_during_a_one_shot_is_found_by_the_mode_check);
+  RUN_TEST(test_recover_reads_the_settings_back);
+  RUN_TEST(test_every_documented_setting_value);
+  RUN_TEST(test_alert_response);
   return UNITY_END();
 }

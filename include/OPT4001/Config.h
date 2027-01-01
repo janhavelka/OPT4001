@@ -28,6 +28,12 @@ using I2cWriteReadFn = Status (*)(uint8_t addr, const uint8_t* txData, size_t tx
                                   uint8_t* rxData, size_t rxLen, uint32_t timeoutMs,
                                   void* user);
 
+/// Optional I2C read callback without a register pointer, only for
+/// readAlertResponse(): start, `addr` with the read bit, data, stop. The driver
+/// passes only the address 0x0C. The rules of `I2cWriteFn` apply.
+using I2cReadFn = Status (*)(uint8_t addr, uint8_t* rxData, size_t rxLen,
+                             uint32_t timeoutMs, void* user);
+
 /// Optional GPIO read callback for the SOT-5X3 INT pin.
 ///
 /// The application owns GPIO configuration, pullups, ISR attachment,
@@ -204,6 +210,7 @@ struct Config {
   /// Step of the millisecond clock in 1..100 ms, for example 10 for a 100 Hz
   /// tick. The wait for four new history slots lasts whole steps plus one.
   uint32_t clockStepMs = 1;
+  I2cReadFn i2cRead = nullptr;  ///< Optional, only for readAlertResponse().
 };
 
 }  // namespace OPT4001

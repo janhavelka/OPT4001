@@ -20,6 +20,12 @@ do not represent published releases.
   register access.
 - Bus-silent binding, staged attach, poll jobs with a transport callback
   budget, cancellation, explicit power-down and manual recovery.
+- `invalidateDeviceState()` tells the driver, without bus access, that the sensor
+  may have lost its settings. Starts and sample reads then return the new
+  `CONFIG_UNKNOWN` until `recover()` or another full apply succeeds.
+- `readAlertResponse()` sends the SMBus alert response and returns the address and
+  status bit of the device that answered. It needs the new optional
+  `Config::i2cRead` callback.
 - Health counters, stable status and state names, settings snapshots and
   diagnostics for uncertain hardware configuration.
 - Arduino and native ESP-IDF diagnostic CLIs for ESP32-S2 and ESP32-S3,
@@ -43,6 +49,12 @@ do not represent published releases.
 - Burst framing follows the last confirmed hardware setting. Synchronous
   reads fall back to individual registers if burst mode is uncertain.
   Poll read jobs require confirmed burst mode.
+- A register word that differs from the last settings ends the trust in all
+  settings. The driver compares every readback, and looks by itself after an
+  all-zero result and before `TIMEOUT` in continuous mode. So a restart of the
+  sensor no longer gives a false 0 lux, if one setting differs from its reset
+  value.
+- `recover()` reads the four setting registers back and needs nine transfers.
 - Lux thresholds round to the nearest representable value. The 64-bit
   threshold conversion preserves the full encoded range.
 - Both CLIs use bounded command storage and cooperative stress sessions.
@@ -71,7 +83,7 @@ do not represent published releases.
 - Leave all output arguments unchanged if a read fails or finds nothing new.
 - Wait between two checks of `tick()` after a failed transfer.
 - Drop measurement state and burst framing after an uncertain general-call
-  reset. Require full reapplication before fresh reads.
+  reset. Starts and sample reads return `CONFIG_UNKNOWN` until a full apply.
 - Time gates, retries and samples from transfer completion. Check the read
   deadline before each transfer. Keep the four-period FIFO gate with cached
   readiness or an INT hint.
