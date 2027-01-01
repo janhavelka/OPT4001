@@ -48,6 +48,11 @@ struct FakeBus {
   bool skipMaxByTwo = false;
   uint32_t shiftOnReadCall = 0;
   uint16_t shiftedLsbCrc = 0;
+  uint16_t shiftedResult = 0;
+  uint32_t transferMs = 0;
+  uint32_t blockStartMs = 0;
+  uint32_t timeoutAfterWrite = 0;
+  bool ignoreOverlappingTrigger = false;
   uint32_t failWriteCall = 0;
   Status indexedWriteError = Status::Error(Err::I2C_ERROR, "forced indexed write error", -22);
   bool timeoutAfterLowStore = false;
@@ -122,6 +127,7 @@ Status fakeWrite(uint8_t addr, const uint8_t* data, size_t len, uint32_t, void* 
     bus->writeFirstBytes[bus->writeCalls] = data != nullptr && len != 0U ? data[0] : 0U;
   }
   bus->writeCalls++;
+  bus->nowMs += bus->transferMs;
   if (!bus->writeStatus.ok()) {
     return bus->writeStatus;
   }
@@ -135,12 +141,16 @@ Status fakeWrite(uint8_t addr, const uint8_t* data, size_t len, uint32_t, void* 
 
   if (len == 1 && data[0] == cmd::GENERAL_CALL_RESET) {
     bus->resetToDefaults();
-    return Status::Ok();
   }
 
   if (len >= 3) {
     const uint8_t reg = data[0];
     const uint16_t value = static_cast<uint16_t>((data[1] << 8) | data[2]);
+    if (bus->ignoreOverlappingTrigger && reg == 0x0A &&
+        ((value & 0x30) == 0x10 || (value & 0x30) == 0x20) &&
+        ((bus->registers[0x0A] & 0x30) == 0x10 || (bus->registers[0x0A] & 0x30) == 0x20)) {
+      return Status::Ok();
+    }
     if (reg != cmd::REG_FLAGS) {
       bus->registers[reg] = value;
     }
@@ -168,6 +178,9 @@ Status fakeWrite(uint8_t addr, const uint8_t* data, size_t len, uint32_t, void* 
     }
   }
 
+  if (bus->writeCalls == bus->timeoutAfterWrite) {
+    return Status::Error(Err::I2C_TIMEOUT, "timeout after store", -24);
+  }
   return Status::Ok();
 }
 
@@ -180,6 +193,10 @@ Status fakeWriteRead(uint8_t addr, const uint8_t* txData, size_t txLen, uint8_t*
     bus->readRegs[bus->readCalls] = txData != nullptr && txLen != 0U ? txData[0] : 0U;
   }
   bus->readCalls++;
+  if (rxLen == 16) {
+    bus->blockStartMs = bus->nowMs;
+  }
+  bus->nowMs += bus->transferMs;
   if (!bus->readStatus.ok()) {
     return bus->readStatus;
   }
@@ -198,6 +215,9 @@ Status fakeWriteRead(uint8_t addr, const uint8_t* txData, size_t txLen, uint8_t*
   }
 
   if (bus->shiftOnReadCall == bus->readCalls) {
+    if (bus->shiftedResult != 0) {
+      bus->registers[0] = bus->shiftedResult;
+    }
     bus->registers[cmd::REG_RESULT_LSB_CRC] = bus->shiftedLsbCrc;
   }
 
@@ -748,20 +768,24 @@ void test_invalid_begin_after_success_resets_default_runtime() {
   TEST_ASSERT_FLOAT_WITHIN(0.001f, 0.0f, snap.lastLux);
 }
 
-void test_begin_normalizes_offline_threshold_on_stored_copy() {
+void test_offline_threshold_zero_switches_the_label_off() {
   FakeBus bus;
   OPT4001::OPT4001 dev;
   Config cfg = makeConfig(bus);
   cfg.offlineThreshold = 0;
-
-  Status st = dev.begin(cfg);
-  TEST_ASSERT_TRUE(st.ok());
-  TEST_ASSERT_EQUAL_UINT8(0u, cfg.offlineThreshold);
-  TEST_ASSERT_EQUAL_UINT8(1u, dev.getConfig().offlineThreshold);
+  TEST_ASSERT_TRUE(dev.begin(cfg).ok());
 
   SettingsSnapshot snap;
   TEST_ASSERT_TRUE(dev.getSettings(snap).ok());
-  TEST_ASSERT_EQUAL_UINT8(1u, snap.offlineThreshold);
+  TEST_ASSERT_EQUAL_UINT8(0u, snap.offlineThreshold);
+
+  bus.readStatus = Status::Error(Err::I2C_TIMEOUT, "no answer");
+  uint16_t id = 0;
+  for (int i = 0; i < 300; ++i) {
+    TEST_ASSERT_TRUE(dev.readDeviceId(id).is(Err::I2C_TIMEOUT));
+    TEST_ASSERT_TRUE(dev.state() == DriverState::DEGRADED);
+  }
+  TEST_ASSERT_EQUAL_UINT8(255u, dev.consecutiveFailures());
 }
 
 void test_get_settings_is_cache_only_without_bus_io() {
@@ -1223,7 +1247,9 @@ void test_attach_write_failures_stop_at_exact_phase_and_mark_partial_truth() {
     TEST_ASSERT_FALSE(dev.isInitialized());
     TEST_ASSERT_EQUAL_UINT32(1U, bus.readCalls);
     TEST_ASSERT_EQUAL_UINT32(writePhase, bus.writeCalls);
-    TEST_ASSERT_EQUAL(writePhase > 1U, dev.hardwareConfigDirty());
+    // Even the first generic bus error can follow delivery on a new binding.
+    assertHardwareConfigDirty(dev, true);
+    assertHardwareConfigDirtyError(dev, st);
     TEST_ASSERT_EQUAL_UINT32(0U, dev.totalFailures());
     TEST_ASSERT_EQUAL_UINT32(0U, dev.totalSuccess());
   }
@@ -1377,7 +1403,8 @@ static void advanceAcrossTimeout(void* user) {
     TEST_FAIL_MESSAGE("Blocking wait missed the timeout across wrap");
   }
   if (bus.skipMaxByTwo) {
-    bus.nowMs += bus.yieldCount == 1 ? UINT32_MAX - 1U : 2U;
+    // The longest step that counts as time passed, see elapsedSince().
+    bus.nowMs += bus.yieldCount == 1 ? UINT32_MAX - 60000U : 60001U;
   } else {
     bus.nowMs += 1U << 30;
   }
@@ -1394,20 +1421,22 @@ void test_blocking_timeout_expires_when_clock_skips_uint32_max() {
       cfg.cooperativeYield = advanceAcrossTimeout;
       OPT4001::OPT4001 dev;
       TEST_ASSERT_TRUE(dev.begin(cfg).ok());
-      bus.nowMs += 110;  // Keep the continuous gate open even at start - 2 ms.
+      bus.nowMs += 70000;  // Keep the continuous gate open even at start - 60001 ms.
       const uint32_t reads = bus.readCalls;
       const uint32_t writes = bus.writeCalls;
       const uint32_t start = bus.nowMs;
       Sample sample;
       TEST_ASSERT_TRUE(dev.readFreshBlocking(sample, UINT32_MAX).is(Err::TIMEOUT));
-      TEST_ASSERT_EQUAL_UINT32(start, bus.nowMs);
-      TEST_ASSERT_EQUAL_UINT32(skipByTwo ? 2 : 4, bus.yieldCount);
       if (mode == Mode::CONTINUOUS) {
+        TEST_ASSERT_EQUAL_UINT32(start, bus.nowMs);
+        TEST_ASSERT_EQUAL_UINT32(skipByTwo ? 2 : 4, bus.yieldCount);
         TEST_ASSERT_EQUAL_UINT32(reads + (skipByTwo ? 2 : 4), bus.readCalls);
         TEST_ASSERT_EQUAL_UINT32(writes, bus.writeCalls);
       } else {
+        // The one-shot itself has a limit, so the wait ends at the first look after it.
+        TEST_ASSERT_EQUAL_UINT32(1, bus.yieldCount);
         TEST_ASSERT_EQUAL_UINT32(writes + 1, bus.writeCalls);
-        TEST_ASSERT_TRUE(dev._conversionStarted && dev._pendingMode == Mode::ONE_SHOT);
+        TEST_ASSERT_FALSE(dev._conversionStarted);
       }
       TEST_ASSERT_FALSE(dev.hasSample());
       TEST_ASSERT_EQUAL_UINT32(0, dev.totalFailures());
@@ -1436,6 +1465,7 @@ void test_blocking_zero_and_short_timeouts_across_wrap() {
     TEST_ASSERT_EQUAL_UINT32(writes + (mode == Mode::POWER_DOWN ? 1 : 0), bus.writeCalls);
     bus.nowMs += 110;
     seedSample(bus, cmd::REG_RESULT, 0, 100, 1);
+    if (mode == Mode::POWER_DOWN) forceHardwareMode(bus, Mode::POWER_DOWN);
     markConversionReady(bus);
     TEST_ASSERT_TRUE(dev.readSample(sample).ok());
   }
@@ -2088,67 +2118,51 @@ static void assertFreshReadsRejected(OPT4001::OPT4001& dev, FakeBus& bus, Err er
 
 void test_fresh_read_admission_precedes_timing_gpio_and_cached_evidence() {
   enum class Gate { CLOSED, RETRY, OPEN, CACHED, INT_HINT };
-  for (bool offline : {false, true}) {
-    for (Gate gate : {Gate::CLOSED, Gate::RETRY, Gate::OPEN, Gate::CACHED, Gate::INT_HINT}) {
-      FakeBus bus;
-      bus.autoCompleteConversions = false;
-      Config cfg = makeConfig(bus);
-      cfg.mode = Mode::CONTINUOUS;
-      cfg.offlineThreshold = 1;
-      cfg.cooperativeYield = fakeAdvancingYield;
-      cfg.intConfig = IntConfig::EVERY_CONVERSION;
-      cfg.intPin = 1;
-      cfg.gpioRead = fakeGpioRead;
-      cfg.gpioUser = &bus;
-      OPT4001::OPT4001 dev;
-      TEST_ASSERT_TRUE(dev.begin(cfg).ok());
-      if (gate != Gate::CLOSED) {
-        bus.nowMs += 100;
-      }
-      if (gate == Gate::CACHED || gate == Gate::INT_HINT) {
-        seedSample(bus, cmd::REG_RESULT, 0, 100, 1);
-        markConversionReady(bus);
-        TEST_ASSERT_TRUE(dev.conversionReady());
-        if (gate == Gate::INT_HINT) {
-          Sample sample;
-          TEST_ASSERT_TRUE(dev.readSample(sample).ok());
-          bus.gpioLevel = false;
-        }
-      }
-      if (offline) {
-        if (gate == Gate::RETRY) {
-          bool ready = true;
-          TEST_ASSERT_TRUE(dev.conversionReady(ready).ok() && !ready);
-        }
-        bus.readStatus = Status::Error(Err::I2C_TIMEOUT, "offline");
-        Flags flags;
-        TEST_ASSERT_TRUE(dev.readFlags(flags).is(Err::I2C_TIMEOUT));
-        bus.readStatus = Status::Ok();
-      } else {
-        TEST_ASSERT_TRUE(dev.startReadSample().inProgress());
-        if (gate == Gate::RETRY) {
-          TEST_ASSERT_TRUE(dev.poll(bus.nowMs, 1).inProgress());
-        }
-      }
-      TEST_ASSERT_EQUAL(gate == Gate::RETRY, dev._readinessRetryArmed);
-      assertFreshReadsRejected(dev, bus, offline ? Err::OFFLINE : Err::BUSY);
-      Sample sample;
-      TEST_ASSERT_TRUE(dev.readSampleSlot(4, sample).is(Err::INVALID_PARAM));
-      if (!offline) {
-        seedSample(bus, cmd::REG_RESULT, 0, 200, 2);
-        markConversionReady(bus);
-        bus.nowMs += 100;
-        for (int i = 0; i < 2 && dev.pollBusy(); ++i) {
-          const uint32_t before = bus.readCalls;
-          const Status st = dev.poll(bus.nowMs, 1);
-          TEST_ASSERT_TRUE(st.ok() || st.inProgress());
-          TEST_ASSERT_EQUAL_UINT32(before + 1, bus.readCalls);
-        }
-        TEST_ASSERT_FALSE(dev.pollBusy());
-        TEST_ASSERT_TRUE(dev.getLastSample(sample).ok());
-        TEST_ASSERT_EQUAL_UINT8(2, sample.counter);
+  for (Gate gate : {Gate::CLOSED, Gate::RETRY, Gate::OPEN, Gate::CACHED, Gate::INT_HINT}) {
+    FakeBus bus;
+    bus.autoCompleteConversions = false;
+    Config cfg = makeConfig(bus);
+    cfg.mode = Mode::CONTINUOUS;
+    cfg.cooperativeYield = fakeAdvancingYield;
+    cfg.intConfig = IntConfig::EVERY_CONVERSION;
+    cfg.intPin = 1;
+    cfg.gpioRead = fakeGpioRead;
+    cfg.gpioUser = &bus;
+    OPT4001::OPT4001 dev;
+    TEST_ASSERT_TRUE(dev.begin(cfg).ok());
+    if (gate != Gate::CLOSED) {
+      bus.nowMs += 100;
+    }
+    if (gate == Gate::CACHED || gate == Gate::INT_HINT) {
+      seedSample(bus, cmd::REG_RESULT, 0, 100, 1);
+      markConversionReady(bus);
+      TEST_ASSERT_TRUE(dev.conversionReady());
+      if (gate == Gate::INT_HINT) {
+        Sample sample;
+        TEST_ASSERT_TRUE(dev.readSample(sample).ok());
+        bus.gpioLevel = false;
       }
     }
+    TEST_ASSERT_TRUE(dev.startReadSample().inProgress());
+    if (gate == Gate::RETRY) {
+      TEST_ASSERT_TRUE(dev.poll(bus.nowMs, 1).inProgress());
+    }
+    TEST_ASSERT_EQUAL(gate == Gate::RETRY, dev._readinessRetryArmed);
+    assertFreshReadsRejected(dev, bus, Err::BUSY);
+    Sample sample;
+    TEST_ASSERT_TRUE(dev.readSampleSlot(4, sample).is(Err::INVALID_PARAM));
+    seedSample(bus, cmd::REG_RESULT, 0, 200, 2);
+    markConversionReady(bus);
+    bus.nowMs += 100;
+    for (int i = 0; i < 2 && dev.pollBusy(); ++i) {
+      const uint32_t before = bus.readCalls;
+      const Status st = dev.poll(bus.nowMs, 1);
+      TEST_ASSERT_TRUE(st.ok() || st.inProgress());
+      TEST_ASSERT_EQUAL_UINT32(before + 1, bus.readCalls);
+    }
+    TEST_ASSERT_FALSE(dev.pollBusy());
+    TEST_ASSERT_TRUE(dev.getLastSample(sample).ok());
+    TEST_ASSERT_EQUAL_UINT8(2, sample.counter);
   }
 }
 
@@ -2171,12 +2185,13 @@ void test_fresh_read_admission_during_attach_reset_and_pending_one_shot() {
   Sample sample;
   TEST_ASSERT_TRUE(dev.readFreshBlocking(sample, 150).ok());
   TEST_ASSERT_EQUAL_UINT32(writes, bus.writeCalls);
-  bus.readStatus = Status::Error(Err::I2C_TIMEOUT, "offline");
+  bus.readStatus = Status::Error(Err::I2C_TIMEOUT, "no answer");
   Flags flags;
   TEST_ASSERT_TRUE(dev.readFlags(flags).is(Err::I2C_TIMEOUT));
   bus.readStatus = Status::Ok();
+  TEST_ASSERT_TRUE(dev.state() == DriverState::OFFLINE);
   TEST_ASSERT_TRUE(dev.startResetAndReapply().inProgress());
-  assertFreshReadsRejected(dev, bus, Err::OFFLINE);
+  assertFreshReadsRejected(dev, bus, Err::BUSY);
   TEST_ASSERT_TRUE(dev.poll(bus.nowMs, 5).ok());
 }
 
@@ -2260,7 +2275,7 @@ void test_poll_read_burst_fifo_full_gate_uses_four_sample_cadence() {
   const uint32_t startMs = bus.nowMs;
   TEST_ASSERT_TRUE(dev.startReadBurst().inProgress());
 
-  bus.nowMs = startMs + 399U;
+  bus.nowMs = startMs + 400U;
   Status st = dev.poll(bus.nowMs, 2);
   TEST_ASSERT_TRUE(st.inProgress());
   TEST_ASSERT_TRUE(dev.pollBusy());
@@ -2271,7 +2286,7 @@ void test_poll_read_burst_fifo_full_gate_uses_four_sample_cadence() {
   seedSample(bus, cmd::REG_FIFO1_MSB, 2, 0x33333, 7, true);
   seedSample(bus, cmd::REG_FIFO2_MSB, 3, 0x44444, 6, true);
   markConversionReady(bus);
-  bus.nowMs = startMs + 400U;
+  bus.nowMs = startMs + 401U;
   st = dev.poll(bus.nowMs, 2);
   TEST_ASSERT_TRUE(st.ok());
   TEST_ASSERT_FALSE(dev.pollBusy());
@@ -2306,6 +2321,7 @@ void test_poll_read_burst_one_shot_forced_auto_gate_uses_full_budget() {
   seedSample(bus, cmd::REG_FIFO1_MSB, 2, 0x33333, 7, true);
   seedSample(bus, cmd::REG_FIFO2_MSB, 3, 0x44444, 6, true);
   markConversionReady(bus);
+  forceHardwareMode(bus, Mode::POWER_DOWN);
   bus.nowMs = readyMs;
   st = dev.poll(bus.nowMs, 2);
   TEST_ASSERT_TRUE(st.ok());
@@ -3212,6 +3228,7 @@ void test_one_shot_ownership_survives_stale_flags_after_power_down() {
     bus.nowMs += dev.getOneShotBudgetMs(Mode::ONE_SHOT);
     seedSample(bus, cmd::REG_RESULT, 0, 322, 2);
     markConversionReady(bus);
+    forceHardwareMode(bus, Mode::POWER_DOWN);
     TEST_ASSERT_TRUE(dev.poll(bus.nowMs, 1).inProgress());
     TEST_ASSERT_EQUAL_UINT32(reads + 1, bus.readCalls);
     TEST_ASSERT_TRUE(dev.poll(bus.nowMs, 1).ok());
@@ -3241,10 +3258,13 @@ void test_tick_expires_one_shot_with_unread_retained_flag() {
   dev.tick(bus.nowMs);
   TEST_ASSERT_FALSE(dev._conversionStarted);
   TEST_ASSERT_TRUE(dev._pendingMode == Mode::POWER_DOWN);
-  TEST_ASSERT_TRUE(dev._conversionReady);
-  TEST_ASSERT_EQUAL_UINT32(reads, bus.readCalls);
+  TEST_ASSERT_FALSE(dev._conversionReady);
+  TEST_ASSERT_EQUAL_UINT32(reads + 1, bus.readCalls);
+  TEST_ASSERT_EQUAL_HEX8(0x0A, bus.readRegs[reads]);
   Sample sample;
+  TEST_ASSERT_TRUE(dev.readSample(sample).is(Err::TIMEOUT));
   TEST_ASSERT_TRUE(dev.readSample(sample).is(Err::MEASUREMENT_NOT_READY));
+  TEST_ASSERT_EQUAL_UINT32(reads + 1, bus.readCalls);
   TEST_ASSERT_FALSE(dev.hasSample());
 }
 
@@ -3408,7 +3428,6 @@ void test_fresh_one_shot_elapsed_without_flag_is_not_ready() {
   TEST_ASSERT_TRUE(st.inProgress());
 
   bus.nowMs += dev.getOneShotBudgetMs(Mode::ONE_SHOT);
-  forceHardwareMode(bus, Mode::POWER_DOWN);
   bus.registers[cmd::REG_FLAGS] =
       static_cast<uint16_t>(bus.registers[cmd::REG_FLAGS] &
                             static_cast<uint16_t>(~cmd::MASK_CONVERSION_READY_FLAG));
@@ -3418,6 +3437,12 @@ void test_fresh_one_shot_elapsed_without_flag_is_not_ready() {
   st = dev.tryReadFreshSample(sample, didRead);
   TEST_ASSERT_TRUE(st.ok());
   TEST_ASSERT_FALSE(didRead);
+  // Elapsed time alone is insufficient. Mode clearing is proof even without FLAGS.
+  forceHardwareMode(bus, Mode::POWER_DOWN);
+  ++bus.nowMs;
+  TEST_ASSERT_TRUE(dev.tryReadFreshSample(sample, didRead).ok());
+  TEST_ASSERT_TRUE(didRead);
+  TEST_ASSERT_EQUAL_UINT8(6, sample.counter);
 }
 
 void test_fresh_one_shot_flag_set_returns_sample() {
@@ -3603,70 +3628,82 @@ void test_read_blocking_propagates_readiness_i2c_error() {
                           static_cast<uint8_t>(st.code));
 }
 
-void test_offline_blocks_normal_operation_without_bus_io() {
-  FakeBus bus;
-  OPT4001::OPT4001 dev;
-  Config cfg = makeConfig(bus);
-  cfg.offlineThreshold = 1;
-  TEST_ASSERT_TRUE(dev.begin(cfg).ok());
+// OFFLINE is a label: each call still reaches the bus, one good transfer ends it.
+void test_offline_refuses_no_call() {
+  for (int call = 0; call < 14; ++call) {
+    FakeBus bus;
+    OPT4001::OPT4001 dev;
+    Config cfg = makeConfig(bus);
+    cfg.offlineThreshold = 5;
+    cfg.mode = call < 7 ? Mode::CONTINUOUS : Mode::POWER_DOWN;
+    TEST_ASSERT_TRUE(dev.begin(cfg).ok());
+    bus.nowMs += 100;
 
-  bus.readStatus = Status::Error(Err::I2C_TIMEOUT, "forced offline timeout", -33);
-  Flags flags;
-  Status st = dev.readFlags(flags);
-  TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(Err::I2C_TIMEOUT),
-                          static_cast<uint8_t>(st.code));
-  TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(DriverState::OFFLINE),
-                          static_cast<uint8_t>(dev.state()));
+    bus.readStatus = bus.writeStatus = Status::Error(Err::I2C_TIMEOUT, "no answer", -33);
+    uint16_t word = 0;
+    for (int failures = 1; failures <= 5; ++failures) {
+      TEST_ASSERT_TRUE(dev.readDeviceId(word).is(Err::I2C_TIMEOUT));
+      TEST_ASSERT_EQUAL_UINT8(failures, dev.consecutiveFailures());
+      TEST_ASSERT_TRUE(dev.state() == (failures < 5 ? DriverState::DEGRADED : DriverState::OFFLINE));
+    }
+    const uint32_t transfers = bus.readCalls + bus.writeCalls;
+    Sample sample;
+    BurstFrame frame;
+    Flags flags;
+    Threshold low, high;
+    Status st;
+    if (call == 0) st = dev.readSample(sample);
+    if (call == 1) st = dev.readBurst(frame);
+    if (call == 2) st = dev.readLatestSample(sample);
+    if (call == 3) st = dev.readFreshBlocking(sample, 10);
+    if (call == 4) { dev.tick(bus.nowMs); st = dev.lastError(); }
+    if (call == 5) { TEST_ASSERT_TRUE(dev.startReadSample().inProgress()); st = dev.poll(bus.nowMs); }
+    if (call == 6) st = dev.readFlags(flags);
+    if (call == 7) st = dev.startConversion();
+    if (call == 8) st = dev.setRange(Range::RANGE_1);
+    if (call == 9) {
+      TEST_ASSERT_TRUE(dev.startConfigureMeasurement(Range::AUTO, ConversionTime::MS_1,
+                                                     Mode::CONTINUOUS).inProgress());
+      st = dev.poll(bus.nowMs);
+    }
+    if (call == 10) st = dev.getThresholds(low, high);
+    if (call == 11) st = dev.readRegister16(cmd::REG_CONFIGURATION, word);
+    if (call == 12) st = dev.writeRegister16(cmd::REG_THRESHOLD_L, 0);
+    if (call == 13) { dev.end(); st = bus.writeStatus; }
+    TEST_ASSERT_TRUE(st.is(Err::I2C_TIMEOUT));
+    TEST_ASSERT_EQUAL_UINT32(transfers + 1, bus.readCalls + bus.writeCalls);
+    if (call == 13) continue;
 
-  bus.readStatus = Status::Ok();
-  const uint32_t readsBefore = bus.readCalls;
-  const uint32_t writesBefore = bus.writeCalls;
-
-  st = dev.readFlags(flags);
-  TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(Err::OFFLINE),
-                          static_cast<uint8_t>(st.code));
-  TEST_ASSERT_EQUAL_STRING("Driver is offline; call recover()", st.msg);
-  TEST_ASSERT_EQUAL_UINT32(readsBefore, bus.readCalls);
-  TEST_ASSERT_EQUAL_UINT32(writesBefore, bus.writeCalls);
-  TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(DriverState::OFFLINE),
-                          static_cast<uint8_t>(dev.state()));
+    TEST_ASSERT_TRUE(dev.state() == DriverState::OFFLINE);
+    bus.readStatus = bus.writeStatus = Status::Ok();
+    TEST_ASSERT_TRUE(dev.readDeviceId(word).ok());
+    TEST_ASSERT_TRUE(dev.state() == DriverState::READY);
+    TEST_ASSERT_EQUAL_UINT8(0, dev.consecutiveFailures());
+  }
 }
 
-void test_failed_recover_from_offline_reasserts_latch_after_apply_failure() {
+void test_failed_recover_counts_like_every_other_call() {
   FakeBus bus;
   OPT4001::OPT4001 dev;
   Config cfg = makeConfig(bus);
   cfg.offlineThreshold = 3;
   TEST_ASSERT_TRUE(dev.begin(cfg).ok());
-
-  bus.readStatus = Status::Error(Err::I2C_TIMEOUT, "forced offline timeout", -34);
-  Flags flags;
-  for (uint8_t i = 0; i < cfg.offlineThreshold; ++i) {
-    Status st = dev.readFlags(flags);
-    TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(Err::I2C_TIMEOUT),
-                            static_cast<uint8_t>(st.code));
+  bus.readStatus = Status::Error(Err::I2C_TIMEOUT, "no answer", -34);
+  uint16_t id = 0;
+  for (int i = 0; i < 2; ++i) {
+    TEST_ASSERT_TRUE(dev.readDeviceId(id).is(Err::I2C_TIMEOUT));
   }
-  TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(DriverState::OFFLINE),
-                          static_cast<uint8_t>(dev.state()));
-  TEST_ASSERT_TRUE(dev.consecutiveFailures() >= cfg.offlineThreshold);
+  TEST_ASSERT_TRUE(dev.recover().is(Err::I2C_TIMEOUT));
+  TEST_ASSERT_TRUE(dev.state() == DriverState::OFFLINE);
 
+  // The identity read succeeds and ends the series, then the first write fails.
   bus.readStatus = Status::Ok();
   bus.failWriteCall = bus.writeCalls + 1U;
-  Status st = dev.recover();
-  TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(Err::I2C_ERROR),
-                          static_cast<uint8_t>(st.code));
-  TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(DriverState::OFFLINE),
-                          static_cast<uint8_t>(dev.state()));
-  TEST_ASSERT_TRUE(dev.consecutiveFailures() >= cfg.offlineThreshold);
-  TEST_ASSERT_FALSE(dev._allowOfflineI2c);
-
-  const uint32_t readsAfterRecover = bus.readCalls;
-  const uint32_t writesAfterRecover = bus.writeCalls;
-  st = dev.readFlags(flags);
-  TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(Err::OFFLINE),
-                          static_cast<uint8_t>(st.code));
-  TEST_ASSERT_EQUAL_UINT32(readsAfterRecover, bus.readCalls);
-  TEST_ASSERT_EQUAL_UINT32(writesAfterRecover, bus.writeCalls);
+  TEST_ASSERT_TRUE(dev.recover().is(Err::I2C_ERROR));
+  TEST_ASSERT_TRUE(dev.state() == DriverState::DEGRADED);
+  TEST_ASSERT_EQUAL_UINT8(1, dev.consecutiveFailures());
+  TEST_ASSERT_TRUE(dev.recover().ok());
+  TEST_ASSERT_TRUE(dev.state() == DriverState::READY);
 }
 
 void test_apply_config_fail_positions_track_partial_hardware_dirty() {
@@ -3785,9 +3822,10 @@ void test_threshold_replay_and_refusals_do_not_create_dirty_state() {
   bus.writeStatus = Status::Error(Err::I2C_ERROR, "replay");
   TEST_ASSERT_TRUE(dev.setThresholds({0, 0}, {0, 2}).is(Err::I2C_ERROR));
   TEST_ASSERT_TRUE(dev.enableThresholdInterrupt({0, 0}, {0, 2}).is(Err::I2C_ERROR));
-  const uint32_t writes = bus.writeCalls;
+  bus.writeStatus = Status::Error(Err::OFFLINE, "adapter refused");
   TEST_ASSERT_TRUE(dev.enableThresholdInterrupt({0, 1}, {0, 2}).is(Err::OFFLINE));
   TEST_ASSERT_TRUE(dev.setThresholds({0, 1}, {0, 2}).is(Err::OFFLINE));
+  const uint32_t writes = bus.writeCalls;
   TEST_ASSERT_TRUE(dev.setThresholds({0, 0x1000}, {0, 2}).is(Err::INVALID_PARAM));
   TEST_ASSERT_EQUAL_UINT32(writes, bus.writeCalls);
   TEST_ASSERT_EQUAL_UINT32(4, dev.totalFailures());
@@ -4311,44 +4349,6 @@ void test_raw_register_access_after_end_is_guarded_without_bus_io() {
   TEST_ASSERT_EQUAL_UINT32(writesBefore, bus.writeCalls);
 }
 
-void test_raw_register_access_offline_matches_normal_operation_without_bus_io() {
-  FakeBus bus;
-  OPT4001::OPT4001 dev;
-  Config cfg = makeConfig(bus);
-  cfg.offlineThreshold = 1;
-  TEST_ASSERT_TRUE(dev.begin(cfg).ok());
-
-  bus.readStatus = Status::Error(Err::I2C_TIMEOUT, "forced offline timeout", -41);
-  Flags flags;
-  Status st = dev.readFlags(flags);
-  TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(Err::I2C_TIMEOUT),
-                          static_cast<uint8_t>(st.code));
-  TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(DriverState::OFFLINE),
-                          static_cast<uint8_t>(dev.state()));
-
-  bus.readStatus = Status::Ok();
-  const uint32_t readsBefore = bus.readCalls;
-  const uint32_t writesBefore = bus.writeCalls;
-
-  st = dev.readFlags(flags);
-  TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(Err::OFFLINE), static_cast<uint8_t>(st.code));
-  TEST_ASSERT_EQUAL_STRING("Driver is offline; call recover()", st.msg);
-
-  uint16_t value = 0;
-  st = dev.readRegister16(cmd::REG_DEVICE_ID, value);
-  TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(Err::OFFLINE), static_cast<uint8_t>(st.code));
-  TEST_ASSERT_EQUAL_STRING("Driver is offline; call recover()", st.msg);
-
-  st = dev.writeRegister16(cmd::REG_CONFIGURATION, cmd::CONFIGURATION_RESET);
-  TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(Err::OFFLINE), static_cast<uint8_t>(st.code));
-  TEST_ASSERT_EQUAL_STRING("Driver is offline; call recover()", st.msg);
-
-  TEST_ASSERT_EQUAL_UINT32(readsBefore, bus.readCalls);
-  TEST_ASSERT_EQUAL_UINT32(writesBefore, bus.writeCalls);
-  TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(DriverState::OFFLINE),
-                          static_cast<uint8_t>(dev.state()));
-}
-
 void test_probe_without_begin_uses_raw_transport_when_cached_config_present() {
   FakeBus bus;
   OPT4001::OPT4001 dev;
@@ -4737,6 +4737,8 @@ void test_all_raw_flags_reads_capture_set_only_readiness() {
     TEST_ASSERT_TRUE(dev.begin(makeConfig(bus)).ok());
     TEST_ASSERT_TRUE(dev.startConversion().inProgress());
     bus.autoCompleteConversions = false;
+    bus.nowMs += 101;
+    forceHardwareMode(bus, Mode::POWER_DOWN);
     bus.registers[cmd::REG_FLAGS] = cmd::MASK_CONVERSION_READY_FLAG;
     uint16_t raw = 0;
     uint8_t bytes[4]{};
@@ -4753,6 +4755,13 @@ void test_all_raw_flags_reads_capture_set_only_readiness() {
       st = dev.readRegisters(cmd::REG_FLAGS, bytes, 1U);
     }
     TEST_ASSERT_TRUE(st.ok());
+    if (method != 3U) {
+      // Only the setter in method 3 has already given up the pending shot.
+      TEST_ASSERT_FALSE(dev._conversionReady);
+      TEST_ASSERT_TRUE(dev._conversionStarted);
+      TEST_ASSERT_TRUE(dev.conversionReady());
+      TEST_ASSERT_EQUAL_HEX8(0x0A, bus.readRegs[bus.readCalls - 1]);
+    }
     TEST_ASSERT_TRUE(dev._conversionReady);
     TEST_ASSERT_FALSE(dev._conversionStarted);
     TEST_ASSERT_TRUE(dev.readFlagsRaw(raw).ok());
@@ -4927,9 +4936,10 @@ void test_raw_burst_writes_and_readback_control_transaction_framing() {
   TEST_ASSERT_TRUE(dev.readIntConfiguration(raw).ok());
   readsBefore = bus.readCalls;
   TEST_ASSERT_TRUE(dev.readLatestSample(sample).ok());
-  TEST_ASSERT_EQUAL_UINT32(readsBefore + 2U, bus.readCalls);
+  TEST_ASSERT_EQUAL_UINT32(readsBefore + 3U, bus.readCalls);
   TEST_ASSERT_EQUAL_UINT32(2U, bus.readLengths[readsBefore]);
   TEST_ASSERT_EQUAL_UINT32(2U, bus.readLengths[readsBefore + 1U]);
+  TEST_ASSERT_EQUAL_UINT32(2U, bus.readLengths[readsBefore + 2U]);
 }
 
 void test_failed_burst_write_invalidates_framing_until_reapply() {
@@ -4943,7 +4953,8 @@ void test_failed_burst_write_invalidates_framing_until_reapply() {
   const uint32_t readsBefore = bus.readCalls;
   Sample sample;
   TEST_ASSERT_TRUE(dev.readLatestSample(sample).ok());
-  TEST_ASSERT_EQUAL_UINT32(readsBefore + 2U, bus.readCalls);
+  TEST_ASSERT_EQUAL_UINT32(readsBefore + 3U, bus.readCalls);
+  TEST_ASSERT_EQUAL_HEX8(1, bus.readRegs[readsBefore + 2U]);
   TEST_ASSERT_TRUE(dev.recover().ok());
   TEST_ASSERT_TRUE(dev._hwBurstEnabled);
 }
@@ -5077,10 +5088,14 @@ void test_corrupt_exponent_fresh_reads_consume_readiness() {
         seedSample(bus, cmd::REG_FIFO1_MSB, 9U, 0x23456U, 15U, true);
         seedSample(bus, cmd::REG_FIFO2_MSB, 8U, 0xFFFFFU, 14U, true);
         if (method == 4U && goodCrc) {
-          // Eight slot reads precede the nonburst movement guard. A malformed
-          // newest frame cannot provide a trusted counter for that guard either.
+          // A moving window must be rejected even with a malformed exponent.
           bus.shiftOnReadCall = bus.readCalls + 8U;
           bus.shiftedLsbCrc = sampleLsbCrcReg(0x34567U, 3U, 0U);
+          BurstFrame moving;
+          TEST_ASSERT_TRUE(dev.readBurst(moving).is(Err::MEASUREMENT_NOT_READY));
+          TEST_ASSERT_TRUE(dev._conversionReady);
+          TEST_ASSERT_EQUAL_UINT8(1U, dev._lastFreshCounter);
+          seedSample(bus, 0, 15U, 0x34567U, corruptCounter, goodCrc);
         }
         Status st;
         BurstFrame burst;
@@ -5274,6 +5289,9 @@ void test_write_configuration_one_shot_and_invalid_fields() {
     TEST_ASSERT_TRUE(dev.writeConfiguration(dev._buildConfigurationRegister(mode)).inProgress());
     TEST_ASSERT_TRUE(dev._conversionStarted);
     TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(mode), static_cast<uint8_t>(dev._pendingMode));
+    bus.nowMs += 101;
+    TEST_ASSERT_TRUE(dev.conversionReady());
+    TEST_ASSERT_EQUAL_HEX16(0, bus.registers[0x0A] & 0x30);
   }
 }
 
@@ -5321,7 +5339,7 @@ void test_online_and_interrupt_latch_contracts() {
 }
 
 void test_counter_proven_readiness_releases_one_shot_ownership() {
-  // A changed counter must release one-shot ownership just as FLAGS does.
+  // A changed counter may predate the next one-shot.
   FakeBus bus;
   OPT4001::OPT4001 dev;
   Config cfg = makeConfig(bus);
@@ -5334,7 +5352,7 @@ void test_counter_proven_readiness_releases_one_shot_ownership() {
   TEST_ASSERT_TRUE(dev.readSample(first).ok());
   TEST_ASSERT_TRUE(dev._lastFreshCounterValid);
 
-  // Run a one-shot and let the counter alone prove it ready.
+  // Run a one-shot. The fake clears the mode at completion.
   TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(Err::IN_PROGRESS),
                           static_cast<uint8_t>(dev.startConversion(Mode::ONE_SHOT).code));
   TEST_ASSERT_TRUE(dev._conversionStarted);
@@ -5345,13 +5363,21 @@ void test_counter_proven_readiness_releases_one_shot_ownership() {
   TEST_ASSERT_TRUE(dev.conversionReady(ready).ok());
   TEST_ASSERT_TRUE(ready);
 
-  // Proven readiness must release one-shot ownership regardless of which
-  // evidence source proved it, so the next one-shot is accepted immediately.
+  // Proven completion permits a new trigger before consuming the frame.
   TEST_ASSERT_FALSE(dev._conversionStarted);
   TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(Mode::POWER_DOWN),
                           static_cast<uint8_t>(dev._pendingMode));
   TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(Err::IN_PROGRESS),
                           static_cast<uint8_t>(dev.startConversion(Mode::ONE_SHOT).code));
+  bus.autoCompleteConversions = false;
+  bus.nowMs += 101;
+  TEST_ASSERT_TRUE(dev.readSample(first).is(Err::MEASUREMENT_NOT_READY));
+  TEST_ASSERT_TRUE(dev.startConversion().is(Err::BUSY));
+  bus.nowMs += 49;
+  forceHardwareMode(bus, Mode::POWER_DOWN);
+  seedSample(bus, 0, 0, 0x33333, 3);
+  TEST_ASSERT_TRUE(dev.readSample(first).ok());
+  TEST_ASSERT_EQUAL_UINT8(3, first.counter);
 }
 
 void test_flags_capture_preserves_continuous_conversion_state() {
@@ -5383,7 +5409,7 @@ void test_poll_counter_readiness_releases_one_shot_before_frame_read() {
     const uint32_t readsBefore = bus.readCalls;
     TEST_ASSERT_TRUE(dev.poll(bus.nowMs, 1U).inProgress());
     TEST_ASSERT_EQUAL_UINT32(readsBefore + 1U, bus.readCalls);
-    TEST_ASSERT_EQUAL_UINT8(cmd::REG_RESULT_LSB_CRC, bus.readRegs[readsBefore]);
+    TEST_ASSERT_EQUAL_HEX8(0x0A, bus.readRegs[readsBefore]);
     TEST_ASSERT_TRUE(dev._conversionReady);
     TEST_ASSERT_FALSE(dev._conversionStarted);
     TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(Mode::POWER_DOWN),
@@ -5391,6 +5417,15 @@ void test_poll_counter_readiness_releases_one_shot_before_frame_read() {
     TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(Err::CANCELLED),
                             static_cast<uint8_t>(dev.cancelPollJob().code));
     TEST_ASSERT_TRUE(dev.startConversion(Mode::ONE_SHOT).inProgress());
+    bus.autoCompleteConversions = false;
+    bus.nowMs += 101;
+    TEST_ASSERT_TRUE(dev.readSample(sample).is(Err::MEASUREMENT_NOT_READY));
+    TEST_ASSERT_TRUE(dev.startConversion().is(Err::BUSY));
+    bus.nowMs += 49;
+    forceHardwareMode(bus, Mode::POWER_DOWN);
+    seedSample(bus, 0, 0, 0x33333, 3);
+    TEST_ASSERT_TRUE(dev.readSample(sample).ok());
+    TEST_ASSERT_EQUAL_UINT8(3, sample.counter);
   }
 }
 
@@ -5416,7 +5451,7 @@ void test_poll_fifo_full_cached_readiness_waits_for_history_gate() {
     TEST_ASSERT_TRUE(dev.startReadBurst().inProgress());
     const uint32_t readsBefore = bus.readCalls;
     TEST_ASSERT_TRUE(dev.poll(bus.nowMs, 2U).inProgress());
-    bus.nowMs = startedMs + 4U * dev.getConversionTimeMs() - 1U;
+    bus.nowMs = startedMs + 4U * dev.getConversionTimeMs();
     TEST_ASSERT_TRUE(dev.poll(bus.nowMs, 2U).inProgress());
     TEST_ASSERT_EQUAL_UINT32(readsBefore, bus.readCalls);
     TEST_ASSERT_FALSE(dev.hasSample());
@@ -5503,8 +5538,1490 @@ void test_fake_one_shot_budget_rounds_once_for_all_timings() {
   }
 }
 
+static void finishShot(FakeBus& bus, uint16_t result, uint16_t lsb) {
+  bus.registers[0] = result;
+  bus.registers[1] = lsb;
+  bus.registers[0x0A] &= 0xFFCF;
+  bus.registers[0x0C] |= 4;
+}
+
+static Status resetByPath(OPT4001::OPT4001& dev, int path) {
+  if (path == 0) return dev.softReset();
+  if (path == 1) return dev.resetAndReapply();
+  TEST_ASSERT_TRUE(dev.startResetAndReapply().inProgress());
+  return dev.poll(0, 8);
+}
+
+void test_drv001_uncertain_reset_discards_measurement_state() {
+  for (int path : {0, 1, 2}) {
+    for (Mode mode : {Mode::CONTINUOUS, Mode::POWER_DOWN}) {
+      for (Err fault : {Err::I2C_TIMEOUT, Err::I2C_NACK_ADDR, Err::BUSY}) {
+        FakeBus bus;
+        OPT4001::OPT4001 dev;
+        Config cfg = makeConfig(bus);
+        cfg.mode = mode;
+        cfg.range = Range::RANGE_1;
+        TEST_ASSERT_TRUE(dev.begin(cfg).ok());
+        bus.autoCompleteConversions = false;
+        if (mode == Mode::POWER_DOWN) TEST_ASSERT_TRUE(dev.startConversion().inProgress());
+        bus.nowMs += 101;
+        finishShot(bus, 0x0010, 0x0010);
+        if (mode == Mode::CONTINUOUS) bus.registers[0x0A] |= 0x30;
+        Sample sample;
+        TEST_ASSERT_TRUE(dev.readSample(sample).ok());
+        TEST_ASSERT_EQUAL_UINT8(1, sample.counter);
+        if (mode == Mode::POWER_DOWN) TEST_ASSERT_TRUE(dev.startConversion().inProgress());
+        const uint32_t writes = bus.writeCalls;
+        if (fault == Err::I2C_TIMEOUT) bus.timeoutAfterWrite = writes + 1;
+        else bus.writeStatus = Status::Error(fault, "not sent", -9);
+        const Status st = resetByPath(dev, path);
+        TEST_ASSERT_TRUE(st.is(fault));
+        TEST_ASSERT_EQUAL_UINT32(writes + 1, bus.writeCalls);
+        TEST_ASSERT_EQUAL_UINT8(0, bus.writeAddresses[writes]);
+        TEST_ASSERT_EQUAL_UINT8(6, bus.writeFirstBytes[writes]);
+        TEST_ASSERT_TRUE(dev.getConfig().mode == mode && dev.getConfig().range == Range::RANGE_1);
+        bus.nowMs += 150;
+        if (fault != Err::I2C_TIMEOUT) {
+          assertHardwareConfigDirty(dev, false);
+          TEST_ASSERT_TRUE(dev._hwBurstEnabled && dev._lastFreshCounterValid && dev.hasSample());
+          TEST_ASSERT_TRUE(dev._conversionStarted);
+          TEST_ASSERT_TRUE(dev.readSample(sample).is(Err::MEASUREMENT_NOT_READY));
+          continue;
+        }
+        TEST_ASSERT_EQUAL_INT32(-24, st.detail);
+        TEST_ASSERT_EQUAL_HEX16(0, bus.registers[1]);
+        TEST_ASSERT_TRUE(dev.readSample(sample).is(Err::MEASUREMENT_NOT_READY));
+        assertHardwareConfigDirty(dev, true);
+        assertHardwareConfigDirtyError(dev, st);
+        TEST_ASSERT_FALSE(dev._lastFreshCounterValid || dev._conversionReady ||
+                          dev._conversionStarted || dev._hwBurstEnabled);
+        TEST_ASSERT_FALSE(dev.hasSample());
+        // Even a framing readback and a captured flag cannot restore trust.
+        uint16_t raw = 0;
+        TEST_ASSERT_TRUE(dev.readIntConfiguration(raw).ok());
+        bus.registers[0x0C] = 4;
+        TEST_ASSERT_TRUE(dev.readFlagsRaw(raw).ok());
+        TEST_ASSERT_EQUAL_HEX16(4, raw);
+        TEST_ASSERT_FALSE(dev.conversionReady());
+        BurstFrame frame;
+        TEST_ASSERT_TRUE(dev.readBurst(frame).is(Err::MEASUREMENT_NOT_READY));
+        TEST_ASSERT_TRUE(dev.startReadSample().is(Err::MEASUREMENT_NOT_READY));
+        assertHardwareConfigDirtyError(dev, st);
+        TEST_ASSERT_TRUE(dev.recover().ok());
+        assertHardwareConfigDirty(dev, false);
+        if (mode == Mode::POWER_DOWN) TEST_ASSERT_TRUE(dev.startConversion().inProgress());
+        bus.nowMs += 101;
+        bus.registers[0] = 0x0010;
+        bus.registers[1] = 0x0010;
+        TEST_ASSERT_TRUE(dev.readSample(sample).ok());
+        TEST_ASSERT_EQUAL_UINT8(1, sample.counter);
+      }
+    }
+  }
+}
+
+void test_drv001_uncertain_reset_offline_and_cached_ready() {
+  FakeBus bus;
+  OPT4001::OPT4001 dev;
+  Config cfg = makeConfig(bus);
+  cfg.offlineThreshold = 1;
+  TEST_ASSERT_TRUE(dev.begin(cfg).ok());
+  finishShot(bus, 0x0010, 0x0010);
+  TEST_ASSERT_TRUE(dev.conversionReady());
+  bus.timeoutAfterWrite = bus.writeCalls + 1;
+  TEST_ASSERT_TRUE(dev.softReset().is(Err::I2C_TIMEOUT));
+  TEST_ASSERT_TRUE(dev.state() == DriverState::OFFLINE);
+  TEST_ASSERT_FALSE(dev._conversionReady);
+  TEST_ASSERT_TRUE(dev.hardwareConfigDirty());
+  const uint32_t reads = bus.readCalls;
+  Sample sample;
+  TEST_ASSERT_TRUE(dev.readSample(sample).is(Err::MEASUREMENT_NOT_READY));
+  TEST_ASSERT_EQUAL_UINT32(reads, bus.readCalls);
+  TEST_ASSERT_TRUE(dev.recover().ok());
+}
+
+static void yieldUntilRetake(void* user) {
+  FakeBus& bus = *static_cast<FakeBus*>(user);
+  ++bus.nowMs;
+  if (++bus.yieldCount == 150) finishShot(bus, 0x2200, 0x0073);
+}
+
+enum class ShotRead { SAMPLE, BURST, BLOCKING, POLL_SAMPLE, POLL_BURST };
+
+static void checkDelayedShot(PackageVariant package, bool retain, bool burst,
+                             ShotRead path, uint8_t budget) {
+  FakeBus bus;
+  bus.autoCompleteConversions = false;
+  bus.retainReadyOnConfig = retain;
+  OPT4001::OPT4001 dev;
+  Config cfg = makeConfig(bus);
+  cfg.range = Range::RANGE_1;
+  cfg.packageVariant = package;
+  cfg.burstMode = burst;
+  cfg.cooperativeYield = yieldUntilRetake;
+  TEST_ASSERT_TRUE(dev.begin(cfg).ok());
+  TEST_ASSERT_TRUE(dev.startConversion().inProgress());
+  bus.nowMs += 101;
+  finishShot(bus, 0x1100, 0x0050);
+  Sample sample;
+  BurstFrame frame;
+  TEST_ASSERT_TRUE(dev.readSample(sample).ok());
+  TEST_ASSERT_EQUAL_UINT8(5, sample.counter);
+  TEST_ASSERT_TRUE(dev.startConversion().inProgress());
+  bus.nowMs += 101;
+  finishShot(bus, 0x1200, 0x0060);
+  TEST_ASSERT_TRUE(dev.setRange(Range::AUTO).ok());
+  TEST_ASSERT_EQUAL_HEX16(retain ? 4 : 0, bus.registers[0x0C]);
+  TEST_ASSERT_TRUE(dev.startConversion().inProgress());
+  const uint32_t start = bus.nowMs, reads = bus.readCalls, writes = bus.writeCalls;
+  const bool job = path == ShotRead::POLL_SAMPLE || path == ShotRead::POLL_BURST;
+  if (path == ShotRead::BLOCKING) {
+    TEST_ASSERT_TRUE(dev.readBlocking(sample, 200).ok());
+    TEST_ASSERT_TRUE(bus.nowMs >= start + 150);
+  } else {
+    if (job) {
+      const Status st = path == ShotRead::POLL_BURST ? dev.startReadBurst() : dev.startReadSample();
+      TEST_ASSERT_EQUAL(!burst, st.is(Err::INVALID_CONFIG));
+      if (!burst) {
+        TEST_ASSERT_EQUAL_UINT32(reads, bus.readCalls);
+        return;
+      }
+      TEST_ASSERT_TRUE(st.inProgress());
+      TEST_ASSERT_TRUE(dev.poll(0, budget).inProgress());
+    }
+    bus.nowMs = start + 101;
+    if (job) TEST_ASSERT_TRUE(dev.poll(0, budget).inProgress());
+    else if (path == ShotRead::SAMPLE) TEST_ASSERT_TRUE(dev.readSample(sample).is(Err::MEASUREMENT_NOT_READY));
+    else TEST_ASSERT_TRUE(dev.readBurst(frame).is(Err::MEASUREMENT_NOT_READY));
+    TEST_ASSERT_EQUAL_UINT32(reads + 1, bus.readCalls);
+    TEST_ASSERT_TRUE(dev._conversionStarted && !dev._conversionReady);
+    TEST_ASSERT_TRUE(dev.startConversion().is(Err::BUSY));
+    TEST_ASSERT_EQUAL_UINT32(writes, bus.writeCalls);
+    bus.nowMs = start + 150;
+    finishShot(bus, 0x2200, 0x0073);
+    if (job) {
+      if (budget == 1) TEST_ASSERT_TRUE(dev.poll(0, 1).inProgress());
+      TEST_ASSERT_TRUE(dev.poll(0, budget).ok());
+      TEST_ASSERT_TRUE(dev.getLastSample(sample).ok());
+      if (path == ShotRead::POLL_BURST) {
+        TEST_ASSERT_TRUE(dev.getLastBurst(frame).ok());
+        TEST_ASSERT_EQUAL_UINT8(7, frame.newest.counter);
+      }
+    } else if (path == ShotRead::SAMPLE) {
+      TEST_ASSERT_TRUE(dev.readSample(sample).ok());
+    } else {
+      TEST_ASSERT_TRUE(dev.readBurst(frame).ok());
+      sample = frame.newest;
+    }
+  }
+  TEST_ASSERT_EQUAL_HEX8(0x0A, bus.readRegs[reads]);
+  TEST_ASSERT_EQUAL_HEX16(0x2200, sample.resultReg);
+  TEST_ASSERT_EQUAL_HEX16(0x0073, sample.resultLsbCrcReg);
+  TEST_ASSERT_EQUAL_UINT32(writes, bus.writeCalls);
+  TEST_ASSERT_TRUE(dev.startConversion().inProgress());
+}
+
+void test_drv002_delayed_retake_never_returns_unread_result() {
+  for (PackageVariant package : {PackageVariant::PICOSTAR, PackageVariant::SOT_5X3}) {
+    for (bool retain : {false, true}) {
+      for (bool burst : {false, true}) {
+        for (ShotRead path : {ShotRead::SAMPLE, ShotRead::BURST, ShotRead::BLOCKING}) {
+          checkDelayedShot(package, retain, burst, path, 1);
+        }
+        for (uint8_t budget : {1, 2}) {
+          checkDelayedShot(package, retain, burst, ShotRead::POLL_SAMPLE, budget);
+          checkDelayedShot(package, retain, burst, ShotRead::POLL_BURST, budget);
+        }
+      }
+    }
+  }
+}
+
+void test_drv002_mode_probe_error_no_clock_and_consumed_control() {
+  for (bool clock : {false, true}) {
+    for (bool consume : {false, true}) {
+      FakeBus bus;
+      bus.autoCompleteConversions = false;
+      OPT4001::OPT4001 dev;
+      Config cfg = makeConfig(bus);
+      if (!clock) cfg.nowMs = nullptr;
+      TEST_ASSERT_TRUE(dev.begin(cfg).ok());
+      Sample sample;
+      finishShot(bus, 0x1100, 0x0050);
+      TEST_ASSERT_TRUE(dev.readSample(sample).ok());
+      TEST_ASSERT_TRUE(dev.startConversion().inProgress());
+      bus.nowMs += 101;
+      finishShot(bus, 0x1200, 0x0060);
+      TEST_ASSERT_TRUE(dev.conversionReady());
+      if (consume) TEST_ASSERT_TRUE(dev.readSample(sample).ok());
+      TEST_ASSERT_TRUE(dev.startConversion().inProgress());
+      bus.nowMs += 101;
+      bus.readStatus = Status::Error(Err::I2C_BUS, "mode read", -8);
+      bool ready = true;
+      assertStatusSame(bus.readStatus, dev.conversionReady(ready));
+      TEST_ASSERT_FALSE(ready);
+      TEST_ASSERT_EQUAL_HEX8(0x0A, bus.readRegs[bus.readCalls - 1]);
+      TEST_ASSERT_TRUE(dev.startConversion().is(Err::BUSY));
+      bus.readStatus = Status::Ok();
+      if (!consume) {
+        TEST_ASSERT_TRUE(dev.readSample(sample).is(Err::MEASUREMENT_NOT_READY));
+        bus.nowMs += 49;
+      }
+      finishShot(bus, 0x2200, 0x0073);
+      TEST_ASSERT_TRUE(dev.readSample(sample).ok());
+      TEST_ASSERT_EQUAL_UINT8(7, sample.counter);
+    }
+  }
+}
+
+void test_drv002_mode_completion_survives_counter_wrap() {
+  for (int path : {0, 1, 2}) {
+    FakeBus bus;
+    OPT4001::OPT4001 dev;
+    bus.autoCompleteConversions = false;
+    TEST_ASSERT_TRUE(dev.begin(makeConfig(bus)).ok());
+    Sample sample;
+    finishShot(bus, 0x1100, 0x0050);
+    TEST_ASSERT_TRUE(dev.readSample(sample).ok());
+    const uint16_t unread[] = {0x0062, 0x0073, 0x0087, 0x0096, 0x00A4, 0x00B5,
+                               0x00C6, 0x00D7, 0x00E5, 0x00F4, 0x0000, 0x0011,
+                               0x0023, 0x0032, 0x0041, 0x0050};
+    for (uint16_t lsb : unread) {
+      TEST_ASSERT_TRUE(dev.startConversion().inProgress());
+      bus.nowMs += 101;
+      finishShot(bus, 0x1100, lsb);
+      bus.registers[0x0C] = 0;
+      if (lsb != 0x0050) TEST_ASSERT_TRUE(dev.conversionReady());
+    }
+    if (path == 2) {
+      // Leave all sixteen results unread and trigger C after the full wrap.
+      TEST_ASSERT_TRUE(dev.conversionReady());
+      TEST_ASSERT_TRUE(dev.startConversion().inProgress());
+      bus.nowMs += 101;
+      TEST_ASSERT_TRUE(dev.readSample(sample).is(Err::MEASUREMENT_NOT_READY));
+      TEST_ASSERT_TRUE(dev.startConversion().is(Err::BUSY));
+      bus.nowMs += 49;
+      finishShot(bus, 0x2200, 0x0073);
+      TEST_ASSERT_TRUE(dev.readSample(sample).ok());
+      TEST_ASSERT_EQUAL_UINT8(7, sample.counter);
+      continue;
+    }
+    if (path == 1) {
+      TEST_ASSERT_TRUE(dev.startReadBurst().inProgress());
+      TEST_ASSERT_TRUE(dev.poll(0, 2).ok());
+      TEST_ASSERT_TRUE(dev.getLastSample(sample).ok());
+    } else {
+      TEST_ASSERT_TRUE(dev.readSample(sample).ok());
+    }
+    TEST_ASSERT_EQUAL_UINT8(5, sample.counter);
+    TEST_ASSERT_TRUE(dev.readSample(sample).is(Err::MEASUREMENT_NOT_READY));
+  }
+}
+
+void test_drv003_typed_triggers_cannot_overlap() {
+  for (uint16_t first : {0x3228, 0x3218}) {
+    FakeBus bus;
+    bus.ignoreOverlappingTrigger = true;
+    OPT4001::OPT4001 dev;
+    TEST_ASSERT_TRUE(dev.begin(makeConfig(bus)).ok());
+    const uint16_t second = first == 0x3228 ? 0x3218 : 0x3228;
+    TEST_ASSERT_TRUE(dev.writeConfiguration(first).inProgress());
+    const uint32_t start = bus.nowMs, writes = bus.writeCalls;
+    ++bus.nowMs;
+    TEST_ASSERT_TRUE(dev.writeConfiguration(second).is(Err::BUSY));
+    TEST_ASSERT_EQUAL_UINT32(writes, bus.writeCalls);
+    TEST_ASSERT_EQUAL_HEX16(first, bus.registers[0x0A]);
+    SettingsSnapshot snap;
+    TEST_ASSERT_TRUE(dev.getSettings(snap).ok());
+    TEST_ASSERT_EQUAL_UINT32(start, snap.conversionStartMs);
+    TEST_ASSERT_EQUAL_UINT8((first >> 4) & 3, static_cast<uint8_t>(snap.pendingMode));
+    bus.nowMs = start + 101;
+    TEST_ASSERT_TRUE(dev.conversionReady());
+    TEST_ASSERT_TRUE(dev.writeConfiguration(second).inProgress());
+    TEST_ASSERT_EQUAL_HEX16(second, bus.registers[0x0A]);
+  }
+}
+
+void test_drv004_split_pair_rejects_crc_valid_mix_before_publication() {
+  for (bool history : {false, true}) {
+    FakeBus bus;
+    OPT4001::OPT4001 dev;
+    Config cfg = makeConfig(bus);
+    cfg.burstMode = false;
+    TEST_ASSERT_TRUE(dev.begin(cfg).ok());
+    finishShot(bus, 0x1100, 0x0050);
+    BurstFrame frame;
+    Sample sample;
+    TEST_ASSERT_TRUE(dev.readBurst(frame).ok());
+    const uint32_t timestamp = dev.sampleTimestampMs();
+    ++bus.nowMs;
+    finishShot(bus, 0x0010, 0x0010);
+    TEST_ASSERT_TRUE(dev.conversionReady());
+    const uint32_t before = bus.readCalls;
+    bus.shiftOnReadCall = before + 1;
+    bus.shiftedResult = 0x0510;
+    bus.shiftedLsbCrc = 0xA026;
+    sample.resultReg = frame.newest.resultReg = frame.fifo0.resultReg = 0xCAFE;
+    const auto read = [&]() { return history ? dev.readBurst(frame) : dev.readSample(sample); };
+    TEST_ASSERT_TRUE(read().is(Err::MEASUREMENT_NOT_READY));
+    TEST_ASSERT_EQUAL_HEX16(0xCAFE, sample.resultReg);
+    TEST_ASSERT_EQUAL_HEX16(0xCAFE, frame.newest.resultReg);
+    TEST_ASSERT_EQUAL_HEX16(0xCAFE, frame.fifo0.resultReg);
+    TEST_ASSERT_TRUE(dev._conversionReady);
+    TEST_ASSERT_EQUAL_UINT8(5, dev._lastFreshCounter);
+    TEST_ASSERT_EQUAL_UINT32(timestamp, dev.sampleTimestampMs());
+    TEST_ASSERT_TRUE(dev.getLastSample(sample).ok());
+    TEST_ASSERT_EQUAL_HEX16(0x1100, sample.resultReg);
+    TEST_ASSERT_TRUE(dev.getLastBurst(frame).ok());
+    TEST_ASSERT_EQUAL_UINT8(5, frame.newest.counter);
+    const uint8_t expected[] = {1, 0, 2, 3, 4, 5, 6, 7, 1};
+    const uint8_t pair[] = {1, 0, 1};
+    TEST_ASSERT_EQUAL_UINT32(before + (history ? 9 : 3), bus.readCalls);
+    TEST_ASSERT_EQUAL_UINT8_ARRAY(history ? expected : pair, bus.readRegs + before, history ? 9 : 3);
+    TEST_ASSERT_TRUE(read().ok());
+    const Sample& result = history ? frame.newest : sample;
+    TEST_ASSERT_EQUAL_HEX16(0x0510, result.resultReg);
+    TEST_ASSERT_EQUAL_HEX16(0xA026, result.resultLsbCrcReg);
+    TEST_ASSERT_EQUAL_UINT8(2, dev._lastFreshCounter);
+    TEST_ASSERT_TRUE(read().is(Err::MEASUREMENT_NOT_READY));
+    bus.nowMs += 6;
+    finishShot(bus, 0x0010, 0x0011);
+    TEST_ASSERT_TRUE(read().is(Err::CRC_ERROR));
+    TEST_ASSERT_FALSE(result.crcValid);
+  }
+}
+
+void test_drv004_guard_compares_entire_word_and_direct_fifo_pairs() {
+  for (int path : {0, 1, 2}) {
+    FakeBus bus;
+    OPT4001::OPT4001 dev;
+    Config cfg = makeConfig(bus);
+    cfg.burstMode = false;
+    TEST_ASSERT_TRUE(dev.begin(cfg).ok());
+    finishShot(bus, 0x0010, 0x0010);
+    TEST_ASSERT_TRUE(dev.conversionReady());
+    Sample sample;
+    BurstFrame frame;
+    bus.shiftOnReadCall = bus.readCalls + 1;
+    bus.shiftedLsbCrc = 0x0110;
+    const Status st = path == 0 ? dev.readLatestSample(sample) :
+                      path == 1 ? dev.readBurst(frame) : dev.readSample(sample);
+    TEST_ASSERT_TRUE(st.is(Err::MEASUREMENT_NOT_READY));
+    TEST_ASSERT_FALSE(dev.hasSample());
+    TEST_ASSERT_TRUE(dev._conversionReady);
+    const uint32_t before = bus.readCalls;
+    TEST_ASSERT_TRUE(dev.readSampleSlot(1, sample).ok());
+    const uint8_t pair[] = {3, 2, 3};
+    TEST_ASSERT_EQUAL_UINT32(before + 3, bus.readCalls);
+    TEST_ASSERT_EQUAL_UINT8_ARRAY(pair, bus.readRegs + before, 3);
+  }
+}
+
+void test_drv005_fifo_gate_starts_after_staged_write() {
+  for (int path : {0, 1, 2}) {
+    for (uint8_t budget : {1, 8}) {
+      for (bool cached : {false, true}) {
+        FakeBus bus;
+        bus.transferMs = 1;
+        OPT4001::OPT4001 dev;
+        Config cfg = makeConfig(bus);
+        cfg.mode = Mode::CONTINUOUS;
+        cfg.intConfig = IntConfig::FIFO_FULL;
+        cfg.conversionTime = ConversionTime::MS_1;
+        cfg.intPin = 4;
+        cfg.gpioRead = fakeGpioRead;
+        cfg.gpioUser = &bus;
+        bus.gpioLevel = false;
+        if (path == 0) {
+          TEST_ASSERT_TRUE(dev.bind(cfg).ok());
+          TEST_ASSERT_TRUE(dev.startAttach().inProgress());
+        } else {
+          TEST_ASSERT_TRUE(dev.begin(cfg).ok());
+          TEST_ASSERT_TRUE((path == 1 ? dev.startConfigureMeasurement(Range::RANGE_1,
+              ConversionTime::MS_1, Mode::CONTINUOUS) : dev.startResetAndReapply()).inProgress());
+        }
+        for (int i = 0; i < 5 && dev.pollBusy(); ++i) dev.poll(0, budget);
+        TEST_ASSERT_TRUE(dev.lastPollStatus().ok());
+        const uint32_t written = bus.nowMs;
+        TEST_ASSERT_EQUAL_HEX8(0x0A, bus.writeFirstBytes[bus.writeCalls - 1]);
+        if (cached) {
+          Flags flags;
+          TEST_ASSERT_TRUE(dev.readFlags(flags).ok() && flags.conversionReady);
+        }
+        TEST_ASSERT_TRUE(dev.startReadBurst().inProgress());
+        const uint32_t before = bus.readCalls;
+        bus.nowMs = written + 4;
+        TEST_ASSERT_TRUE(dev.poll(0, budget).inProgress());
+        TEST_ASSERT_EQUAL_UINT32(before, bus.readCalls);
+        TEST_ASSERT_EQUAL_UINT32(written, dev._conversionStartMs);
+        bus.nowMs = written + 5;
+        if (!cached && budget == 1) TEST_ASSERT_TRUE(dev.poll(0, 1).inProgress());
+        TEST_ASSERT_TRUE(dev.poll(0, budget).ok());
+        TEST_ASSERT_TRUE(bus.blockStartMs >= written + 5);
+        TEST_ASSERT_EQUAL_UINT32(bus.nowMs, dev.sampleTimestampMs());
+        TEST_ASSERT_EQUAL_UINT32(bus.nowMs, dev._conversionStartMs);
+      }
+    }
+  }
+}
+
+void test_drv005_retry_and_sample_times_follow_transfers() {
+  for (bool job : {false, true}) {
+    FakeBus bus;
+    bus.autoCompleteConversions = false;
+    bus.transferMs = 3;
+    OPT4001::OPT4001 dev;
+    TEST_ASSERT_TRUE(dev.begin(makeConfig(bus)).ok());
+    TEST_ASSERT_TRUE(dev.startConversion().inProgress());
+    TEST_ASSERT_EQUAL_UINT32(bus.nowMs, dev._conversionStartMs);
+    if (job) TEST_ASSERT_TRUE(dev.startReadSample().inProgress());
+    bus.nowMs += 101;
+    Sample sample;
+    const auto read = [&]() { return job ? dev.poll(0, 2) : dev.readSample(sample); };
+    TEST_ASSERT_TRUE(read().is(job ? Err::IN_PROGRESS : Err::MEASUREMENT_NOT_READY));
+    const uint32_t reads = bus.readCalls;
+    bus.nowMs += 5;
+    finishShot(bus, 0x2200, 0x0073);
+    TEST_ASSERT_TRUE(read().is(job ? Err::IN_PROGRESS : Err::MEASUREMENT_NOT_READY));
+    TEST_ASSERT_EQUAL_UINT32(reads, bus.readCalls);
+    ++bus.nowMs;
+    TEST_ASSERT_TRUE(read().ok());
+    TEST_ASSERT_EQUAL_UINT32(bus.nowMs, dev.sampleTimestampMs());
+  }
+}
+
+void test_drv006_deadline_between_readiness_and_block() {
+  for (bool burst : {false, true}) {
+    for (uint8_t budget : {2, 1}) {
+      for (bool wrap : {false, true}) {
+        for (int probe : {0, 1, 2, 3}) {
+          FakeBus bus;
+          bus.autoCompleteConversions = false;
+          OPT4001::OPT4001 dev;
+          Config cfg = makeConfig(bus);
+          cfg.mode = probe == 2 ? Mode::POWER_DOWN : Mode::CONTINUOUS;
+          if (wrap) bus.nowMs = UINT32_MAX - 1100;
+          TEST_ASSERT_TRUE(dev.begin(cfg).ok());
+          if (probe == 1) {
+            bus.nowMs += 100;
+            bus.registers[0x0C] = 4;
+            bus.registers[0] = 0x0010;
+            bus.registers[1] = 0x0010;
+            Sample sample;
+            TEST_ASSERT_TRUE(dev.readSample(sample).ok());
+          }
+          if (probe == 2) TEST_ASSERT_TRUE(dev.startConversion().inProgress());
+          const uint32_t start = bus.nowMs;
+          TEST_ASSERT_TRUE((burst ? dev.startReadBurst() : dev.startReadSample()).inProgress());
+          TEST_ASSERT_TRUE(dev.poll(0, 0).inProgress());
+          bus.registers[0x0C] = 4;
+          bus.registers[0] = 0x0510;
+          bus.registers[1] = 0xA026;
+          if (probe == 2) bus.registers[0x0A] &= 0xFFCF;
+          if (probe == 3) {
+            bus.nowMs += 100;
+            TEST_ASSERT_TRUE(dev.poll(0, 1).inProgress());
+          }
+          const uint32_t reads = bus.readCalls;
+          bus.transferMs = 2;
+          bus.nowMs = start + 1403;
+          Status st = dev.poll(0, budget);
+          if (probe == 3) {
+            TEST_ASSERT_TRUE(st.ok());
+            TEST_ASSERT_EQUAL_UINT32(start + 1403, bus.blockStartMs);
+            TEST_ASSERT_EQUAL_UINT32(start + 1405, dev.sampleTimestampMs());
+          } else {
+            if (budget == 1 && st.inProgress()) st = dev.poll(0, 1);
+            TEST_ASSERT_TRUE(st.is(Err::TIMEOUT));
+            TEST_ASSERT_EQUAL_UINT32(0, bus.blockStartMs);
+            TEST_ASSERT_EQUAL_HEX8(probe == 0 ? 0x0C : probe == 1 ? 1 : 0x0A, bus.readRegs[reads]);
+          }
+          TEST_ASSERT_FALSE(dev.pollBusy());
+          TEST_ASSERT_EQUAL_UINT32(reads + 1, bus.readCalls);
+        }
+      }
+    }
+  }
+}
+
+static void checkUncertainTypedWrite(int path) {
+  for (Err fault : {Err::I2C_TIMEOUT, Err::I2C_NACK_ADDR, Err::BUSY}) {
+    FakeBus bus;
+    OPT4001::OPT4001 dev;
+    Config cfg = makeConfig(bus);
+    if (path == 2) cfg.mode = Mode::CONTINUOUS;
+    TEST_ASSERT_TRUE(dev.begin(cfg).ok());
+    const uint8_t reg = path == 1 ? 0x0B : 0x0A;
+    const uint16_t oldWord = bus.registers[reg];
+    const uint16_t word = path == 0 ? 0x0238 : path == 1 ? 0x8001 : 0x3208;
+    TEST_ASSERT_NOT_EQUAL(oldWord, word);
+    if (fault == Err::I2C_TIMEOUT) bus.timeoutAfterWrite = bus.writeCalls + 1;
+    else bus.writeStatus = Status::Error(fault, "not sent", -9);
+    const Status st = path == 0 ? dev.writeConfiguration(word) :
+                      path == 1 ? dev.writeIntConfiguration(word) : dev.powerDown();
+    TEST_ASSERT_TRUE(st.is(fault));
+    TEST_ASSERT_TRUE(dev.getConfig().mode == cfg.mode && dev.getConfig().range == cfg.range);
+    TEST_ASSERT_TRUE(dev.getConfig().intDirection == cfg.intDirection && dev.getConfig().burstMode);
+    TEST_ASSERT_EQUAL(path == 2, dev._conversionStarted);
+    if (fault != Err::I2C_TIMEOUT) {
+      TEST_ASSERT_EQUAL_HEX16(oldWord, bus.registers[reg]);
+      assertHardwareConfigDirty(dev, false);
+      TEST_ASSERT_TRUE(dev._hwBurstEnabled);
+      continue;
+    }
+    TEST_ASSERT_EQUAL_HEX16(word, bus.registers[reg]);
+    TEST_ASSERT_EQUAL_INT32(-24, st.detail);
+    assertHardwareConfigDirty(dev, true);
+    assertHardwareConfigDirtyError(dev, st);
+    uint16_t id = 0;
+    TEST_ASSERT_TRUE(dev.readDeviceId(id).ok());
+    bus.writeStatus = Status::Error(Err::I2C_BUS, "later error", -25);
+    TEST_ASSERT_TRUE(dev.powerDown().is(Err::I2C_BUS));
+    assertHardwareConfigDirty(dev, true);
+    assertHardwareConfigDirtyError(dev, st);
+    bus.writeStatus = Status::Ok();
+    TEST_ASSERT_TRUE(dev.recover().ok());
+    TEST_ASSERT_EQUAL_HEX16(oldWord, bus.registers[reg]);
+    assertHardwareConfigDirty(dev, false);
+    assertHardwareConfigDirtyError(dev, Status::Ok());
+  }
+}
+
+void test_drv007_typed_writes_keep_first_failure() {
+  checkUncertainTypedWrite(0);
+  checkUncertainTypedWrite(1);
+}
+
+void test_drv008_power_down_keeps_first_failure() {
+  checkUncertainTypedWrite(2);
+}
+
+void test_drv009_uncertain_trigger_reconciles_before_retrigger() {
+  for (bool typed : {false, true}) {
+    for (bool typedRetry : {false, true}) {
+      for (int delivery : {0, 1, 2, 3}) {
+        FakeBus bus;
+        bus.ignoreOverlappingTrigger = true;
+        bus.autoCompleteConversions = false;
+        OPT4001::OPT4001 dev;
+        TEST_ASSERT_TRUE(dev.begin(makeConfig(bus)).ok());
+        const Err fault = delivery < 2 ? Err::I2C_TIMEOUT :
+                          delivery == 2 ? Err::I2C_NACK_ADDR : Err::BUSY;
+        if (delivery == 0) bus.timeoutAfterWrite = bus.writeCalls + 1;
+        else bus.writeStatus = Status::Error(fault, "not stored");
+        const uint32_t start = bus.nowMs;
+        TEST_ASSERT_TRUE((typed ? dev.writeConfiguration(0x3228) : dev.startConversion()).is(fault));
+        bus.writeStatus = Status::Ok();
+        ++bus.nowMs;
+        const uint32_t reads = bus.readCalls, writes = bus.writeCalls;
+        const Status st = typedRetry ? dev.writeConfiguration(0x3218) :
+                                      dev.startConversion(Mode::ONE_SHOT_FORCED_AUTO);
+        TEST_ASSERT_EQUAL_UINT32(reads + (delivery < 2 ? 1 : 0), bus.readCalls);
+        if (delivery < 2) TEST_ASSERT_EQUAL_HEX8(0x0A, bus.readRegs[reads]);
+        if (delivery != 0) {
+          TEST_ASSERT_TRUE(st.inProgress());
+          TEST_ASSERT_EQUAL_UINT32(writes + 1, bus.writeCalls);
+          TEST_ASSERT_EQUAL_HEX16(0x3218, bus.registers[0x0A]);
+          continue;
+        }
+        TEST_ASSERT_TRUE(st.is(Err::BUSY));
+        TEST_ASSERT_EQUAL_UINT32(writes, bus.writeCalls);
+        TEST_ASSERT_EQUAL_UINT32(start, dev._conversionStartMs);
+        TEST_ASSERT_TRUE(dev._pendingMode == Mode::ONE_SHOT);
+        TEST_ASSERT_FALSE(dev.conversionReady());
+        TEST_ASSERT_EQUAL_UINT32(reads + 1, bus.readCalls);
+        bus.nowMs = start + 101;
+        finishShot(bus, 0x2200, 0x0073);
+        Sample sample;
+        TEST_ASSERT_TRUE(dev.readSample(sample).ok());
+        TEST_ASSERT_EQUAL_UINT8(7, sample.counter);
+      }
+    }
+  }
+}
+
+void test_drv009_unproven_mode_probe_and_read_jobs() {
+  for (int path : {0, 1, 2}) {
+    for (bool stored : {false, true}) {
+      FakeBus bus;
+      bus.autoCompleteConversions = false;
+      OPT4001::OPT4001 dev;
+      TEST_ASSERT_TRUE(dev.begin(makeConfig(bus)).ok());
+      if (stored) bus.timeoutAfterWrite = bus.writeCalls + 1;
+      else bus.writeStatus = Status::Error(Err::I2C_TIMEOUT, "not stored");
+      TEST_ASSERT_TRUE(dev.startConversion().is(Err::I2C_TIMEOUT));
+      bus.writeStatus = Status::Ok();
+      bus.readStatus = Status::Error(Err::I2C_BUS, "mode unavailable", -14);
+      assertStatusSame(bus.readStatus, dev.writeConfiguration(0x3218));
+      TEST_ASSERT_TRUE(dev._conversionStarted);
+      bus.readStatus = Status::Ok();
+      const uint32_t reads = bus.readCalls;
+      bool ready = true;
+      if (path == 0) {
+        TEST_ASSERT_TRUE(dev.conversionReady(ready).ok());
+        TEST_ASSERT_FALSE(ready);
+      } else {
+        TEST_ASSERT_TRUE((path == 1 ? dev.startReadSample() : dev.startReadBurst()).inProgress());
+        TEST_ASSERT_TRUE(dev.poll(0, 2).is(stored ? Err::IN_PROGRESS : Err::MEASUREMENT_NOT_READY));
+        TEST_ASSERT_EQUAL(stored, dev.pollBusy());
+      }
+      TEST_ASSERT_EQUAL_UINT32(reads + 1, bus.readCalls);
+      TEST_ASSERT_EQUAL_HEX8(0x0A, bus.readRegs[reads]);
+      TEST_ASSERT_EQUAL(stored, dev._conversionStarted);
+      TEST_ASSERT_FALSE(dev.hasSample());
+      if (!stored) continue;
+      bus.nowMs += 101;
+      finishShot(bus, 0x2200, 0x0073);
+      Sample sample;
+      if (path == 0) TEST_ASSERT_TRUE(dev.readSample(sample).ok());
+      else TEST_ASSERT_TRUE(dev.poll(0, 2).ok());
+      TEST_ASSERT_TRUE(dev.getLastSample(sample).ok());
+      TEST_ASSERT_EQUAL_UINT8(7, sample.counter);
+    }
+  }
+}
+
+void test_drv009_possible_configuration_change_is_not_completion() {
+  for (int path : {0, 1, 2, 3, 4}) {
+    FakeBus bus;
+    OPT4001::OPT4001 dev;
+    bus.autoCompleteConversions = false;
+    TEST_ASSERT_TRUE(dev.begin(makeConfig(bus)).ok());
+    TEST_ASSERT_TRUE(dev.startConversion().inProgress());
+    if (path < 4) bus.timeoutAfterWrite = bus.writeCalls + (path == 1 ? 4 : 1);
+    const Status st = path == 0 ? dev.powerDown() : path == 1 ? dev.setRange(Range::RANGE_1) :
+                      path == 2 ? dev.writeConfiguration(0x3208) : dev.writeRegister16(0x0A, 0x3208);
+    TEST_ASSERT_TRUE(st.is(path == 4 ? Err::OK : Err::I2C_TIMEOUT));
+    TEST_ASSERT_EQUAL_HEX16(0, bus.registers[0x0A] & 0x30);
+    const uint32_t reads = bus.readCalls;
+    Sample sample;
+    TEST_ASSERT_TRUE(dev.readSample(sample).is(Err::MEASUREMENT_NOT_READY));
+    TEST_ASSERT_EQUAL_UINT32(reads + 1, bus.readCalls);
+    TEST_ASSERT_EQUAL_HEX8(0x0A, bus.readRegs[reads]);
+    TEST_ASSERT_FALSE(dev._conversionStarted || dev._conversionReady || dev.hasSample());
+    TEST_ASSERT_TRUE(dev.startConversion().inProgress());
+  }
+}
+
+void test_drv010_initial_low_write_has_no_replay_baseline() {
+  for (bool attach : {false, true}) {
+    for (bool delivered : {true, false}) {
+      FakeBus bus;
+      OPT4001::OPT4001 dev;
+      Config cfg = makeConfig(bus);
+      cfg.lowThreshold = Threshold{0, 1};
+      cfg.highThreshold = Threshold{0, 2};
+      bus.timeoutAfterLowStore = delivered;
+      if (!delivered) bus.writeStatus = Status::Error(Err::I2C_NACK_ADDR, "address rejected");
+      Status st;
+      if (attach) {
+        TEST_ASSERT_TRUE(dev.bind(cfg).ok());
+        TEST_ASSERT_TRUE(dev.startAttach().inProgress());
+        st = dev.poll(0, 8);
+      } else {
+        st = dev.begin(cfg);
+      }
+      TEST_ASSERT_TRUE(st.is(delivered ? Err::I2C_TIMEOUT : Err::I2C_NACK_ADDR));
+      TEST_ASSERT_TRUE(dev.state() == DriverState::UNINIT);
+      TEST_ASSERT_EQUAL_HEX16(delivered ? 1 : 0, bus.registers[8]);
+      TEST_ASSERT_EQUAL_HEX16(0xBFFF, bus.registers[9]);
+      TEST_ASSERT_EQUAL_UINT16(1, dev.getConfig().lowThreshold.result);
+      TEST_ASSERT_EQUAL_UINT16(2, dev.getConfig().highThreshold.result);
+      assertHardwareConfigDirty(dev, delivered);
+      if (delivered) assertHardwareConfigDirtyError(dev, st);
+      bus.writeStatus = Status::Ok();
+      TEST_ASSERT_TRUE(dev.startAttach().inProgress());
+      TEST_ASSERT_TRUE(dev.poll(0, 8).ok());
+      TEST_ASSERT_EQUAL_HEX16(2, bus.registers[9]);
+      assertHardwareConfigDirty(dev, false);
+      bus.timeoutAfterLowStore = true;
+      TEST_ASSERT_TRUE(dev.setRange(Range::RANGE_1).is(Err::I2C_TIMEOUT));
+      assertHardwareConfigDirty(dev, false);
+    }
+  }
+}
+
+void test_drv011_threshold_exact_float_boundary() {
+  for (PackageVariant package : {PackageVariant::SOT_5X3, PackageVariant::PICOSTAR}) {
+    FakeBus bus;
+    OPT4001::OPT4001 dev;
+    Config cfg = makeConfig(bus);
+    cfg.packageVariant = package;
+    TEST_ASSERT_TRUE(dev.begin(cfg).ok());
+    const float maxLux = dev.thresholdToLux(Threshold{15, 4095});
+    TEST_ASSERT_TRUE(maxLux == (package == PackageVariant::SOT_5X3 ? 15028716.0f : 10734797.0f));
+    Threshold out;
+    TEST_ASSERT_TRUE(dev.luxToThreshold(maxLux, out).ok());
+    TEST_ASSERT_EQUAL_UINT8(15, out.exponent);
+    TEST_ASSERT_EQUAL_UINT16(4095, out.result);
+    TEST_ASSERT_TRUE(dev.luxToThreshold(std::nextafter(maxLux,
+        std::numeric_limits<float>::infinity()), out).is(Err::INVALID_PARAM));
+  }
+}
+
+void test_drv012_old_flags_never_complete_a_pending_shot() {
+  for (int path : {0, 1, 2, 3}) {
+    for (bool retain : {true, false}) {
+      FakeBus bus;
+      bus.retainReadyOnConfig = retain;
+      OPT4001::OPT4001 dev;
+      Config cfg = makeConfig(bus);
+      cfg.mode = Mode::CONTINUOUS;
+      TEST_ASSERT_TRUE(dev.begin(cfg).ok());
+      bus.registers[0] = 0x1200;
+      bus.registers[1] = 0x0060;
+      bus.nowMs += 100;
+      maybeCompleteConversion(bus);
+      TEST_ASSERT_EQUAL_HEX16(4, bus.registers[0x0C]);
+      bus.autoCompleteConversions = false;
+      TEST_ASSERT_TRUE(dev.powerDown().ok());
+      TEST_ASSERT_TRUE(dev.startConversion().inProgress());
+      ++bus.nowMs;
+      uint16_t raw = 0;
+      if (path == 0) {
+        Flags flags;
+        TEST_ASSERT_TRUE(dev.readFlags(flags).ok());
+        raw = flags.raw;
+      } else if (path == 1) {
+        TEST_ASSERT_TRUE(dev.readFlagsRaw(raw).ok());
+      } else if (path == 2) {
+        TEST_ASSERT_TRUE(dev.readRegister16(0x0C, raw).ok());
+      } else {
+        uint8_t bytes[4]{};
+        TEST_ASSERT_TRUE(dev.readRegisters(0x0B, bytes, 4).ok());
+        raw = bytes[3];
+      }
+      TEST_ASSERT_EQUAL_HEX16(retain ? 4 : 0, raw);
+      TEST_ASSERT_EQUAL_HEX16(0, bus.registers[0x0C]);
+      const uint32_t reads = bus.readCalls;
+      Sample sample;
+      TEST_ASSERT_TRUE(dev.readSample(sample).is(Err::MEASUREMENT_NOT_READY));
+      TEST_ASSERT_EQUAL_UINT32(reads, bus.readCalls);
+      TEST_ASSERT_TRUE(dev.startConversion().is(Err::BUSY));
+      bus.nowMs += 100;
+      dev.tick(0);
+      TEST_ASSERT_EQUAL_HEX8(0x0A, bus.readRegs[reads]);
+      TEST_ASSERT_TRUE(dev._conversionStarted && !dev._conversionReady);
+      bus.nowMs += 49;
+      finishShot(bus, 0x2200, 0x0073);
+      dev.tick(0);
+      TEST_ASSERT_TRUE(dev.readSample(sample).ok());
+      TEST_ASSERT_EQUAL_UINT8(7, sample.counter);
+    }
+  }
+}
+
+static void checkRejectedStart(OPT4001::OPT4001& dev, Status st, Err error) {
+  TEST_ASSERT_TRUE(st.is(error));
+  TEST_ASSERT_FALSE(dev.pollBusy());
+  assertStatusSame(st, dev.lastPollStatus());
+  assertStatusSame(st, dev.poll(0));
+}
+
+void test_drv013_rejected_starts_and_competing_busy() {
+  FakeBus bus;
+  OPT4001::OPT4001 dev;
+  checkRejectedStart(dev, dev.startAttach(), Err::NOT_BOUND);
+  checkRejectedStart(dev, dev.startResetAndReapply(), Err::NOT_INITIALIZED);
+  TEST_ASSERT_TRUE(dev.begin(makeConfig(bus)).ok());
+  checkRejectedStart(dev, dev.startAttach(), Err::BUSY);
+  checkRejectedStart(dev, dev.startReadSample(), Err::MEASUREMENT_NOT_READY);
+  checkRejectedStart(dev, dev.startConfigureMeasurement(Range::AUTO, ConversionTime::MS_100,
+                     Mode::ONE_SHOT), Err::INVALID_PARAM);
+  checkRejectedStart(dev, dev.startReadBurst(), Err::MEASUREMENT_NOT_READY);
+  TEST_ASSERT_TRUE(dev.powerDown().ok());
+  TEST_ASSERT_TRUE(dev.startConversion().inProgress());
+  const Status active = dev.startReadSample();
+  TEST_ASSERT_TRUE(active.inProgress());
+  TEST_ASSERT_TRUE(dev.startReadBurst().is(Err::BUSY));
+  TEST_ASSERT_TRUE(dev.startResetAndReapply().is(Err::BUSY));
+  assertStatusSame(active, dev.lastPollStatus());
+  TEST_ASSERT_TRUE(dev.cancelPollJob().is(Err::CANCELLED));
+  TEST_ASSERT_TRUE(dev.bind(makeConfig(bus)).ok());
+  const Status attaching = dev.startAttach();
+  TEST_ASSERT_TRUE(attaching.inProgress());
+  TEST_ASSERT_TRUE(dev.startReadSample().is(Err::BUSY));
+  TEST_ASSERT_TRUE(dev.startConfigureMeasurement(Range::AUTO, ConversionTime::MS_100,
+                   Mode::CONTINUOUS).is(Err::BUSY));
+  assertStatusSame(attaching, dev.lastPollStatus());
+}
+
+void test_drv002_int_hint_probes_only_mode() {
+  for (int path : {0, 1, 2}) {
+    FakeBus bus;
+    OPT4001::OPT4001 dev;
+    Config cfg = makeConfig(bus);
+    cfg.intPin = 4;
+    cfg.gpioRead = fakeGpioRead;
+    cfg.gpioUser = &bus;
+    cfg.intConfig = IntConfig::EVERY_CONVERSION;
+    bus.gpioLevel = false;
+    bus.autoCompleteConversions = false;
+    TEST_ASSERT_TRUE(dev.begin(cfg).ok());
+    TEST_ASSERT_TRUE(dev.startConversion().inProgress());
+    const uint32_t reads = bus.readCalls;
+    ++bus.nowMs;
+    bus.registers[0x0C] = 4;
+    if (path == 0) dev.tick(0);
+    if (path == 1) TEST_ASSERT_FALSE(dev.conversionReady());
+    if (path == 2) {
+      TEST_ASSERT_TRUE(dev.startReadSample().inProgress());
+      TEST_ASSERT_TRUE(dev.poll(0, 2).inProgress());
+    }
+    TEST_ASSERT_EQUAL_UINT32(reads + 1, bus.readCalls);
+    TEST_ASSERT_EQUAL_HEX8(0x0A, bus.readRegs[reads]);
+    TEST_ASSERT_EQUAL_HEX16(4, bus.registers[0x0C]);
+    TEST_ASSERT_TRUE(dev._conversionStarted && !dev._conversionReady);
+  }
+}
+
+void test_drv009_reconcile_mode_reported_by_sensor() {
+  FakeBus bus;
+  OPT4001::OPT4001 dev;
+  bus.autoCompleteConversions = false;
+  TEST_ASSERT_TRUE(dev.begin(makeConfig(bus)).ok());
+  TEST_ASSERT_TRUE(dev.startConversion().inProgress());
+  bus.timeoutAfterWrite = bus.writeCalls + 1;
+  TEST_ASSERT_TRUE(dev.writeRegister16(0x0A, 0x3218).is(Err::I2C_TIMEOUT));
+  const uint32_t reads = bus.readCalls;
+  TEST_ASSERT_TRUE(dev.startConversion().is(Err::BUSY));
+  TEST_ASSERT_EQUAL_UINT32(reads + 1, bus.readCalls);
+  TEST_ASSERT_EQUAL_HEX8(0x0A, bus.readRegs[reads]);
+  TEST_ASSERT_TRUE(dev._pendingMode == Mode::ONE_SHOT_FORCED_AUTO);
+  bus.nowMs += 101;
+  finishShot(bus, 0x2200, 0x0073);
+  Sample sample;
+  TEST_ASSERT_TRUE(dev.readSample(sample).ok());
+  TEST_ASSERT_EQUAL_UINT8(7, sample.counter);
+}
+
+// ===== Driver rules: time, waits, flags, outputs, constants =====
+
+static constexpr uint32_t DAY_MS = 86400000U;
+
+// A reading up to 60 s older than the start is no time passed. Everything else is.
+void test_wait_limits_hold_for_clock_steps_back_and_for_49_days() {
+  enum { SHOT, SHOT_JOB, CONTINUOUS, CONTINUOUS_RETRY, FIFO_JOB, KINDS };
+  for (int kind = SHOT; kind < KINDS; ++kind) {
+    for (uint32_t step : {0U - 1U, 0U - 60000U, 25U * DAY_MS, 35U * DAY_MS, 0U - 60201U}) {
+      const bool job = kind == SHOT_JOB || kind == FIFO_JOB;
+      const bool shot = kind == SHOT || kind == SHOT_JOB;
+      FakeBus bus;
+      bus.autoCompleteConversions = false;
+      Config cfg = makeConfig(bus);
+      if (!shot) cfg.mode = Mode::CONTINUOUS;
+      if (kind == FIFO_JOB) cfg.intConfig = IntConfig::FIFO_FULL;
+      OPT4001::OPT4001 dev;
+      bus.nowMs = 5000000;
+      TEST_ASSERT_TRUE(dev.begin(cfg).ok());
+      Sample sample;
+      if (shot) TEST_ASSERT_TRUE(dev.startConversion().inProgress());
+      if (job) {
+        TEST_ASSERT_TRUE((shot ? dev.startReadSample() : dev.startReadBurst()).inProgress());
+        TEST_ASSERT_TRUE(dev.poll(0, 0).inProgress());
+      }
+      if (kind == CONTINUOUS_RETRY) {
+        bus.nowMs += 200;
+        TEST_ASSERT_TRUE(dev.readSample(sample).is(Err::MEASUREMENT_NOT_READY));
+      }
+      bus.nowMs += step;
+      const uint32_t reads = bus.readCalls;
+      const Status st = job ? dev.poll(0) : dev.readSample(sample);
+      if (step >= 0U - 60000U) {
+        TEST_ASSERT_TRUE(st.is(job ? Err::IN_PROGRESS : Err::MEASUREMENT_NOT_READY));
+        TEST_ASSERT_EQUAL_UINT32(reads, bus.readCalls);
+      } else if (shot || job) {
+        TEST_ASSERT_TRUE(st.is(Err::TIMEOUT));
+      } else {  // Continuous mode looks again and needs 16 looks for a timeout.
+        TEST_ASSERT_TRUE(st.is(Err::MEASUREMENT_NOT_READY));
+        TEST_ASSERT_EQUAL_UINT32(reads + 1, bus.readCalls);
+      }
+    }
+  }
+}
+
+void test_sample_age_of_an_older_time_is_zero() {
+  FakeBus bus;
+  OPT4001::OPT4001 dev;
+  TEST_ASSERT_TRUE(dev.begin(makeConfig(bus)).ok());
+  seedSample(bus, 0, 0, 0x12345, 1);
+  Sample sample;
+  TEST_ASSERT_TRUE(dev.readLatestSample(sample).ok());
+  const uint32_t stamp = dev.sampleTimestampMs();
+  TEST_ASSERT_EQUAL_UINT32(0, dev.sampleAgeMs(stamp - 1));
+  TEST_ASSERT_EQUAL_UINT32(0, dev.sampleAgeMs(stamp - 60000));
+  TEST_ASSERT_EQUAL_UINT32(UINT32_MAX - 60000U, dev.sampleAgeMs(stamp - 60001));
+}
+
+static void stepBackOnce(void* user) {
+  FakeBus& bus = *static_cast<FakeBus*>(user);
+  bus.nowMs += ++bus.yieldCount == 5 ? 0U - 30U : 1U;
+}
+
+void test_blocking_wait_survives_a_clock_step_back() {
+  FakeBus bus;
+  bus.autoCompleteConversions = false;
+  Config cfg = makeConfig(bus);
+  cfg.cooperativeYield = stepBackOnce;
+  OPT4001::OPT4001 dev;
+  TEST_ASSERT_TRUE(dev.begin(cfg).ok());
+  Sample sample;
+  TEST_ASSERT_TRUE(dev.readBlocking(sample, 50).is(Err::TIMEOUT));
+  TEST_ASSERT_EQUAL_UINT32(81, bus.yieldCount);  // 50 ms, the step and the 30 ms again.
+}
+
+static Config makeFifoConfig(FakeBus& bus) {
+  Config cfg = makeConfig(bus);
+  cfg.mode = Mode::CONTINUOUS;
+  cfg.intConfig = IntConfig::FIFO_FULL;
+  cfg.conversionTime = ConversionTime::MS_1;
+  return cfg;
+}
+
+// Four conversions of 1 ms: whole clock steps that cover 4 ms, plus one step.
+void test_fifo_gate_lasts_whole_clock_steps_plus_one() {
+  const uint32_t cases[][2] = {{1, 5}, {3, 9}, {4, 8}, {10, 20}, {100, 200}};
+  for (const auto& c : cases) {
+    FakeBus bus;
+    bus.nowMs = UINT32_MAX - 3U;
+    Config cfg = makeFifoConfig(bus);
+    cfg.clockStepMs = c[0];
+    OPT4001::OPT4001 dev;
+    TEST_ASSERT_TRUE(dev.begin(cfg).ok());
+    TEST_ASSERT_TRUE(dev.startReadBurst().inProgress());
+    const uint32_t reads = bus.readCalls;
+    bus.nowMs += c[1] - 1U;
+    TEST_ASSERT_TRUE(dev.poll(0, 1).inProgress());
+    TEST_ASSERT_EQUAL_UINT32(reads, bus.readCalls);
+    ++bus.nowMs;
+    TEST_ASSERT_TRUE(dev.poll(0, 1).inProgress());
+    TEST_ASSERT_EQUAL_UINT32(reads + 1, bus.readCalls);
+  }
+  for (uint32_t step : {0U, 101U}) {
+    FakeBus bus;
+    Config cfg = makeConfig(bus);
+    cfg.clockStepMs = step;
+    OPT4001::OPT4001 dev;
+    TEST_ASSERT_TRUE(dev.bind(cfg).is(Err::INVALID_CONFIG));
+  }
+}
+
+// Without a clock hook the time of the poll that wrote is older than the write.
+void test_fifo_gate_without_clock_hook_starts_with_the_next_time() {
+  FakeBus bus;
+  Config cfg = makeFifoConfig(bus);
+  cfg.nowMs = nullptr;
+  OPT4001::OPT4001 dev;
+  TEST_ASSERT_TRUE(dev.begin(cfg).ok());
+  TEST_ASSERT_TRUE(dev.startConfigureMeasurement(Range::AUTO, ConversionTime::MS_1,
+                                                 Mode::CONTINUOUS).inProgress());
+  TEST_ASSERT_TRUE(dev.poll(1000, 4).ok());
+  TEST_ASSERT_TRUE(dev.startReadBurst().inProgress());
+  const uint32_t reads = bus.readCalls;
+  for (uint32_t now : {1012U, 1016U, 900U}) {  // The last one is an older reading.
+    TEST_ASSERT_TRUE(dev.poll(now, 1).inProgress());
+    TEST_ASSERT_EQUAL_UINT32(reads, bus.readCalls);
+  }
+  TEST_ASSERT_TRUE(dev.poll(1017, 1).inProgress());
+  TEST_ASSERT_EQUAL_UINT32(reads + 1, bus.readCalls);
+}
+
+void test_older_caller_time_starts_no_wait() {
+  FakeBus bus;
+  bus.autoCompleteConversions = false;
+  Config cfg = makeConfig(bus);
+  cfg.nowMs = nullptr;
+  OPT4001::OPT4001 dev;
+  TEST_ASSERT_TRUE(dev.begin(cfg).ok());
+  dev.tick(100000);
+  dev.tick(99000);  // A second task hands over an older reading.
+  TEST_ASSERT_TRUE(dev.startConversion().inProgress());
+  const uint32_t reads = bus.readCalls;
+  dev.tick(100100);
+  TEST_ASSERT_EQUAL_UINT32(reads, bus.readCalls);
+  dev.tick(100101);
+  TEST_ASSERT_EQUAL_UINT32(reads + 1, bus.readCalls);
+}
+
+void test_one_shot_that_never_ends_reports_timeout_once() {
+  FakeBus bus;
+  bus.autoCompleteConversions = false;
+  OPT4001::OPT4001 dev;
+  TEST_ASSERT_TRUE(dev.begin(makeConfig(bus)).ok());
+  TEST_ASSERT_TRUE(dev.startConversion().inProgress());
+  Sample sample;
+  sample.resultReg = 0xCAFE;
+  bus.nowMs += 1403;  // 4 * 101 ms + 1000 ms - 1 ms
+  TEST_ASSERT_TRUE(dev.readSample(sample).is(Err::MEASUREMENT_NOT_READY));
+  ++bus.nowMs;
+  TEST_ASSERT_TRUE(dev.readSample(sample).is(Err::TIMEOUT));
+  TEST_ASSERT_TRUE(dev.readSample(sample).is(Err::MEASUREMENT_NOT_READY));
+  TEST_ASSERT_EQUAL_HEX16(0xCAFE, sample.resultReg);
+  bus.registers[0x0A] &= 0xFFCF;
+  TEST_ASSERT_TRUE(dev.startConversion().inProgress());
+  TEST_ASSERT_TRUE(dev.readSample(sample).is(Err::MEASUREMENT_NOT_READY));
+}
+
+// The task rests for minutes inside the look that still finds a running one-shot.
+void test_result_behind_a_slow_look_is_no_timeout() {
+  for (bool tick : {false, true}) {
+    FakeBus bus;
+    bus.autoCompleteConversions = false;
+    OPT4001::OPT4001 dev;
+    TEST_ASSERT_TRUE(dev.begin(makeConfig(bus)).ok());
+    TEST_ASSERT_TRUE(dev.startConversion().inProgress());
+    bus.nowMs += 101;
+    bus.transferMs = 100000;
+    Sample sample;
+    if (tick) dev.tick(0);
+    else TEST_ASSERT_TRUE(dev.readSample(sample).is(Err::MEASUREMENT_NOT_READY));
+    bus.transferMs = 0;
+    seedSample(bus, 0, 0, 0x12345, 1);
+    bus.registers[0x0A] &= 0xFFCF;
+    bus.nowMs += 10;
+    TEST_ASSERT_TRUE(dev.readSample(sample).ok());
+  }
+}
+
+void test_continuous_mode_without_new_samples_reports_timeout() {
+  FakeBus bus;
+  Config cfg = makeConfig(bus);
+  cfg.mode = Mode::CONTINUOUS;
+  OPT4001::OPT4001 dev;
+  TEST_ASSERT_TRUE(dev.begin(cfg).ok());
+  bus.autoCompleteConversions = false;
+  Sample sample;
+  for (uint8_t counter : {1, 2}) {
+    bus.nowMs += 100;
+    seedSample(bus, 0, 0, 0x12345, counter);
+    bus.registers[0x0C] = 4;
+    TEST_ASSERT_TRUE(dev.readSample(sample).ok());
+    TEST_ASSERT_EQUAL_UINT32(counter, dev.freshSampleCount());
+  }
+  // One look after a long time can hit the same counter by chance.
+  bus.nowMs += 160000;
+  TEST_ASSERT_TRUE(dev.readSample(sample).is(Err::MEASUREMENT_NOT_READY));
+  seedSample(bus, 0, 0, 0x12345, 3);
+  bus.nowMs += 100;
+  TEST_ASSERT_TRUE(dev.readSample(sample).ok());
+  // No more conversions: 16 looks and the time limit.
+  for (int round = 0; round < 2; ++round) {
+    for (int look = 1; look < 16; ++look) {
+      bus.nowMs += 100;
+      TEST_ASSERT_TRUE(dev.readSample(sample).is(Err::MEASUREMENT_NOT_READY));
+    }
+    bus.nowMs += 100;
+    TEST_ASSERT_TRUE(dev.readSample(sample).is(Err::TIMEOUT));
+  }
+  seedSample(bus, 0, 0, 0x12345, 4);
+  bus.nowMs += 100;
+  TEST_ASSERT_TRUE(dev.readSample(sample).ok());
+  TEST_ASSERT_EQUAL_UINT32(4, dev.freshSampleCount());
+
+  // Hundreds of looks within the limit. 4 * 2 ms + 1000 ms at 0.6 ms a conversion.
+  bus.nowMs += 1000;
+  TEST_ASSERT_TRUE(dev.setConversionTime(ConversionTime::US_600).ok());
+  bus.nowMs += 240;
+  for (int ms = 240; ms < 1008; ++ms, ++bus.nowMs) {
+    TEST_ASSERT_TRUE(dev.readSample(sample).is(Err::MEASUREMENT_NOT_READY));
+  }
+  TEST_ASSERT_TRUE(dev.readSample(sample).is(Err::TIMEOUT));
+  TEST_ASSERT_TRUE(dev.bind(cfg).ok());
+  TEST_ASSERT_EQUAL_UINT32(0, dev.freshSampleCount());
+}
+
+void test_tick_waits_after_a_failed_transfer() {
+  enum { CONTINUOUS, SHOT, UNPROVEN_SHOT, KINDS };
+  for (int kind = CONTINUOUS; kind < KINDS; ++kind) {
+    FakeBus bus;
+    bus.autoCompleteConversions = false;
+    Config cfg = makeConfig(bus);
+    if (kind == CONTINUOUS) cfg.mode = Mode::CONTINUOUS;
+    OPT4001::OPT4001 dev;
+    TEST_ASSERT_TRUE(dev.begin(cfg).ok());
+    if (kind == SHOT) TEST_ASSERT_TRUE(dev.startConversion().inProgress());
+    if (kind == UNPROVEN_SHOT) {
+      bus.timeoutAfterWrite = bus.writeCalls + 1;
+      TEST_ASSERT_TRUE(dev.startConversion().is(Err::I2C_TIMEOUT));
+    }
+    bus.nowMs += 101;
+    bus.readStatus = Status::Error(Err::I2C_TIMEOUT, "no answer");
+    const uint32_t reads = bus.readCalls;
+    for (int i = 0; i < 12; ++i) {  // 100 ms / 16 = 6 ms between two tries.
+      dev.tick(0);
+      TEST_ASSERT_EQUAL_UINT32(reads + 1 + i / 6, bus.readCalls);
+      ++bus.nowMs;
+    }
+  }
+}
+
+// The first readiness check of continuous mode reads FLAGS and so clears it.
+void test_flags_cleared_by_a_readiness_check_are_still_reported() {
+  for (bool reset : {false, true}) {
+    FakeBus bus;
+    Config cfg = makeConfig(bus);
+    cfg.mode = Mode::CONTINUOUS;
+    OPT4001::OPT4001 dev;
+    TEST_ASSERT_TRUE(dev.begin(cfg).ok());
+    bus.nowMs += 100;
+    bus.registers[0x0C] = 0x000E;
+    seedSample(bus, 0, 0, 0x12345, 1);
+    Sample sample;
+    TEST_ASSERT_TRUE(dev.readSample(sample).ok());
+    bus.registers[0x0C] = 0x0001;
+    uint16_t raw = 0;
+    TEST_ASSERT_TRUE(dev.readRegister16(0x0C, raw).ok());
+    TEST_ASSERT_EQUAL_HEX16(0x0001, raw);
+    if (reset) TEST_ASSERT_TRUE(dev.resetAndReapply().ok());
+    Flags flags;
+    TEST_ASSERT_TRUE(dev.readFlags(flags).ok());
+    TEST_ASSERT_EQUAL_HEX16(reset ? 0x0000 : 0x000A, flags.raw);
+    TEST_ASSERT_EQUAL(!reset, flags.overload);
+    TEST_ASSERT_EQUAL(!reset, flags.highThreshold);
+    TEST_ASSERT_FALSE(flags.lowThreshold || flags.conversionReady);
+    TEST_ASSERT_TRUE(dev.readFlagsRaw(raw).ok());
+    TEST_ASSERT_EQUAL_HEX16(0, raw);
+  }
+}
+
+static Status failingReadAfterSomeBytes(uint8_t addr, const uint8_t* tx, size_t txLen, uint8_t* rx,
+                                        size_t rxLen, uint32_t timeoutMs, void* user) {
+  const Status st = fakeWriteRead(addr, tx, txLen, rx, rxLen, timeoutMs, user);
+  if (!st.ok()) memset(rx, 0xEE, rxLen - 1);
+  return st;
+}
+
+void test_outputs_stay_unchanged_when_a_read_gives_nothing() {
+  for (bool burst : {false, true}) {
+    FakeBus bus;
+    Config cfg = makeConfig(bus);
+    cfg.mode = Mode::CONTINUOUS;
+    cfg.burstMode = burst;
+    cfg.i2cWriteRead = failingReadAfterSomeBytes;
+    OPT4001::OPT4001 dev;
+    TEST_ASSERT_TRUE(dev.begin(cfg).ok());
+    seedSample(bus, 0, 0, 0x12345, 1);
+    bus.nowMs += 100;
+    Sample sample;
+    TEST_ASSERT_TRUE(dev.readSample(sample).ok());
+    bus.autoCompleteConversions = false;
+
+    // The ready flag is still set, but the frame is the one that was read already.
+    BurstFrame frame;
+    sample.resultReg = frame.newest.resultReg = frame.fifo2.resultReg = 0xCAFE;
+    Flags flags;
+    bus.registers[0x0C] = 4;
+    TEST_ASSERT_TRUE(dev.readFlags(flags).ok());
+    TEST_ASSERT_TRUE(dev.readSample(sample).is(Err::MEASUREMENT_NOT_READY));
+    bus.registers[0x0C] = 4;
+    TEST_ASSERT_TRUE(dev.readFlags(flags).ok());
+    TEST_ASSERT_TRUE(dev.readBurst(frame).is(Err::MEASUREMENT_NOT_READY));
+    TEST_ASSERT_EQUAL_HEX16(0xCAFE, sample.resultReg);
+    TEST_ASSERT_EQUAL_HEX16(0xCAFE, frame.newest.resultReg);
+    TEST_ASSERT_EQUAL_HEX16(0xCAFE, frame.fifo2.resultReg);
+
+    uint8_t block[26];
+    memset(block, 0xA5, sizeof(block));
+    bus.readStatus = Status::Error(Err::I2C_BUS, "broken block");
+    TEST_ASSERT_TRUE(dev.readRegisters(0, block, 26).is(Err::I2C_BUS));
+    TEST_ASSERT_EACH_EQUAL_HEX8(0xA5, block, sizeof(block));
+    bus.readStatus = Status::Ok();
+    TEST_ASSERT_TRUE(dev.readRegisters(8, block, 5).ok());
+    const uint8_t expected[] = {0x00, 0x00, 0xBF, 0xFF, 0x32, 0xA5};
+    TEST_ASSERT_EQUAL_HEX8_ARRAY(expected, block, 6);
+  }
+}
+
+static uint32_t g_failReadCall = 0;
+static Status failOneRead(uint8_t addr, const uint8_t* tx, size_t txLen, uint8_t* rx,
+                          size_t rxLen, uint32_t timeoutMs, void* user) {
+  const Status st = fakeWriteRead(addr, tx, txLen, rx, rxLen, timeoutMs, user);
+  return static_cast<FakeBus*>(user)->readCalls == g_failReadCall
+             ? Status::Error(Err::I2C_BUS, "one broken read") : st;
+}
+
+void test_half_read_register_block_leaves_the_buffer_alone() {
+  FakeBus bus;
+  Config cfg = makeConfig(bus);
+  cfg.burstMode = false;
+  cfg.i2cWriteRead = failOneRead;
+  OPT4001::OPT4001 dev;
+  TEST_ASSERT_TRUE(dev.begin(cfg).ok());
+  uint8_t block[4] = {0xA5, 0xA5, 0xA5, 0xA5};
+  g_failReadCall = bus.readCalls + 2;
+  TEST_ASSERT_TRUE(dev.readRegisters(9, block, 4).is(Err::I2C_BUS));
+  TEST_ASSERT_EACH_EQUAL_HEX8(0xA5, block, 4);
+  Threshold low{1, 2}, high{3, 4};
+  g_failReadCall = bus.readCalls + 2;
+  TEST_ASSERT_TRUE(dev.getThresholds(low, high).is(Err::I2C_BUS));
+  TEST_ASSERT_EQUAL_UINT16(2, low.result);
+  TEST_ASSERT_EQUAL_UINT16(4, high.result);
+}
+
+void test_transfer_error_ends_a_read_job() {
+  for (uint32_t transfer : {1U, 2U}) {
+    FakeBus bus;
+    Config cfg = makeConfig(bus);
+    cfg.i2cWriteRead = failOneRead;
+    OPT4001::OPT4001 dev;
+    TEST_ASSERT_TRUE(dev.begin(cfg).ok());
+    TEST_ASSERT_TRUE(dev.startConversion().inProgress());
+    TEST_ASSERT_TRUE(dev.startReadSample().inProgress());
+    bus.nowMs += 101;
+    g_failReadCall = bus.readCalls + transfer;
+    TEST_ASSERT_TRUE(dev.poll(0, 255).is(Err::I2C_BUS));
+    TEST_ASSERT_FALSE(dev.pollBusy());
+    TEST_ASSERT_TRUE(dev.startReadSample().inProgress());  // The result still waits.
+  }
+}
+
+void test_get_thresholds_does_not_replace_the_desired_ones() {
+  FakeBus bus;
+  Config cfg = makeConfig(bus);
+  cfg.lowThreshold = Threshold{1, 0x111};
+  cfg.highThreshold = Threshold{2, 0x222};
+  OPT4001::OPT4001 dev;
+  TEST_ASSERT_TRUE(dev.begin(cfg).ok());
+  bus.registers[8] = 0x0000;  // The sensor lost them.
+  bus.registers[9] = 0xBFFF;
+  Threshold low, high;
+  TEST_ASSERT_TRUE(dev.getThresholds(low, high).ok());
+  TEST_ASSERT_EQUAL_UINT16(0x000, low.result);
+  TEST_ASSERT_EQUAL_UINT16(0xFFF, high.result);
+  TEST_ASSERT_EQUAL_UINT8(11, high.exponent);
+  TEST_ASSERT_TRUE(dev.recover().ok());
+  TEST_ASSERT_EQUAL_HEX16(0x1111, bus.registers[8]);
+  TEST_ASSERT_EQUAL_HEX16(0x2222, bus.registers[9]);
+}
+
+void test_failed_setters_keep_the_old_settings() {
+  for (int setter = 0; setter < 12; ++setter) {
+    FakeBus bus;
+    OPT4001::OPT4001 dev;
+    TEST_ASSERT_TRUE(dev.begin(makeConfig(bus)).ok());
+    SettingsSnapshot before, after;
+    TEST_ASSERT_TRUE(dev.getSettings(before).ok());
+    bus.writeStatus = Status::Error(Err::I2C_NACK_ADDR, "absent");
+    Status st;
+    if (setter == 0) st = dev.setRange(Range::RANGE_3);
+    if (setter == 1) st = dev.setConversionTime(ConversionTime::MS_25);
+    if (setter == 2) st = dev.setMode(Mode::CONTINUOUS);
+    if (setter == 3) st = dev.setQuickWake(true);
+    if (setter == 4) st = dev.setInterruptLatch(InterruptLatch::TRANSPARENT);
+    if (setter == 5) st = dev.setInterruptPolarity(InterruptPolarity::ACTIVE_HIGH);
+    if (setter == 6) st = dev.setFaultCount(FaultCount::FAULTS_4);
+    if (setter == 7) st = dev.setIntDirection(IntDirection::PIN_INPUT);
+    if (setter == 8) st = dev.setIntConfig(IntConfig::FIFO_FULL);
+    if (setter == 9) st = dev.setBurstMode(false);
+    if (setter == 10) st = dev.setThresholds(Threshold{1, 2}, Threshold{3, 4});
+    if (setter == 11) {
+      st = dev.configureMeasurement(Range::RANGE_3, ConversionTime::MS_25, Mode::CONTINUOUS, true);
+    }
+    TEST_ASSERT_TRUE(st.is(Err::I2C_NACK_ADDR));
+    TEST_ASSERT_TRUE(dev.getSettings(after).ok());
+    TEST_ASSERT_TRUE(before.range == after.range && before.mode == after.mode);
+    TEST_ASSERT_TRUE(before.conversionTime == after.conversionTime);
+    TEST_ASSERT_TRUE(before.quickWake == after.quickWake && before.burstMode == after.burstMode);
+    TEST_ASSERT_TRUE(before.interruptLatch == after.interruptLatch);
+    TEST_ASSERT_TRUE(before.interruptPolarity == after.interruptPolarity);
+    TEST_ASSERT_TRUE(before.faultCount == after.faultCount);
+    TEST_ASSERT_TRUE(before.intDirection == after.intDirection);
+    TEST_ASSERT_TRUE(before.intConfig == after.intConfig);
+    TEST_ASSERT_TRUE(before.lowThreshold.result == after.lowThreshold.result &&
+                     before.highThreshold.result == after.highThreshold.result);
+  }
+}
+
+void test_two_sensors_do_not_influence_each_other() {
+  FakeBus deadBus, goodBus;
+  Config deadCfg = makeConfig(deadBus), goodCfg = makeConfig(goodBus);
+  deadCfg.range = Range::RANGE_2;
+  goodCfg.mode = Mode::CONTINUOUS;
+  OPT4001::OPT4001 dead, good;
+  TEST_ASSERT_TRUE(dead.begin(deadCfg).ok());
+  TEST_ASSERT_TRUE(good.begin(goodCfg).ok());
+  deadBus.readStatus = deadBus.writeStatus = Status::Error(Err::I2C_TIMEOUT, "dead");
+  Sample sample;
+  for (uint8_t i = 1; i <= 5; ++i) {
+    TEST_ASSERT_TRUE(dead.startConversion().is(Err::I2C_TIMEOUT));
+    goodBus.nowMs += 100;
+    seedSample(goodBus, 0, 0, 0x12345, i);
+    TEST_ASSERT_TRUE(good.readSample(sample).ok());
+    TEST_ASSERT_EQUAL_UINT8(i, sample.counter);
+  }
+  TEST_ASSERT_TRUE(dead.state() == DriverState::OFFLINE && good.state() == DriverState::READY);
+  TEST_ASSERT_EQUAL_UINT32(0, good.totalFailures());
+  TEST_ASSERT_EQUAL_UINT32(5, good.freshSampleCount());
+  TEST_ASSERT_EQUAL_UINT32(0, dead.freshSampleCount());
+  TEST_ASSERT_FALSE(dead.hasSample());
+  TEST_ASSERT_TRUE(dead.getRange() == Range::RANGE_2 && good.getRange() == Range::AUTO);
+}
+
+void test_lux_units_have_literal_values() {
+  // Mantissa 1000000, exponent 4: 16000000 codes. 7.2 and 8.6.1: 437.5 and 312.5 ulx a code.
+  for (PackageVariant package : {PackageVariant::SOT_5X3, PackageVariant::PICOSTAR}) {
+    const bool sot = package == PackageVariant::SOT_5X3;
+    FakeBus bus;
+    Config cfg = makeConfig(bus);
+    cfg.packageVariant = package;
+    OPT4001::OPT4001 dev;
+    TEST_ASSERT_TRUE(dev.begin(cfg).ok());
+    uint64_t microLux = 0;
+    uint32_t milliLux = 0;
+    float lux = 0;
+    const uint32_t mantissa[] = {1000000, 1000000, 1000000, 0x1235, 0x1235};
+    const uint8_t exponent[] = {4, 4, 4, 0, 0};
+    for (uint8_t i = 0; i < 5; ++i) {
+      TEST_ASSERT_TRUE(dev.startConversion().inProgress());
+      bus.nowMs += 101;
+      seedSample(bus, 0, exponent[i], mantissa[i], static_cast<uint8_t>(i + 1));
+      if (i == 0) TEST_ASSERT_TRUE(dev.readMicroLux(microLux).ok());
+      if (i == 1) TEST_ASSERT_TRUE(dev.readMilliLux(milliLux).ok());
+      if (i == 2) TEST_ASSERT_TRUE(dev.readLux(lux).ok());
+      if (i == 2) {
+        TEST_ASSERT_TRUE(microLux == (sot ? 7000000000ULL : 5000000000ULL));
+        TEST_ASSERT_EQUAL_UINT32(sot ? 7000000U : 5000000U, milliLux);
+        TEST_ASSERT_EQUAL_FLOAT(sot ? 7000.0f : 5000.0f, lux);
+      }
+      if (i == 3) TEST_ASSERT_TRUE(dev.readMilliLux(milliLux).ok());
+      if (i == 4) TEST_ASSERT_TRUE(dev.readMicroLux(microLux).ok());
+    }
+    // 4661 codes: 2039187.5 ulx and 1456562.5 ulx, rounded to the next unit.
+    TEST_ASSERT_TRUE(microLux == (sot ? 2039188ULL : 1456563ULL));
+    TEST_ASSERT_EQUAL_UINT32(sot ? 2039U : 1457U, milliLux);
+  }
+}
+
+#define CONSTANT(name, value, place) TEST_ASSERT_EQUAL_HEX32_MESSAGE(value, cmd::name, #name " " place)
+
+// Literal numbers of TI SBOS993A, not taken from the driver.
+void test_command_table_matches_the_data_sheet() {
+  CONSTANT(I2C_ADDR_GND, 0x44U, "8.5.1.1");
+  CONSTANT(I2C_ADDR_DEFAULT, 0x45U, "8.5.1.1");
+  CONSTANT(I2C_ADDR_SDA, 0x46U, "8.5.1.1");
+  CONSTANT(REG_RESULT, 0x00U, "8.6.1.1");
+  CONSTANT(REG_RESULT_LSB_CRC, 0x01U, "8.6.1.2");
+  CONSTANT(REG_FIFO0_MSB, 0x02U, "8.6.1.3");
+  CONSTANT(REG_FIFO0_LSB_CRC, 0x03U, "8.6.1.4");
+  CONSTANT(REG_FIFO1_MSB, 0x04U, "8.6.1.5");
+  CONSTANT(REG_FIFO1_LSB_CRC, 0x05U, "8.6.1.6");
+  CONSTANT(REG_FIFO2_MSB, 0x06U, "8.6.1.7");
+  CONSTANT(REG_FIFO2_LSB_CRC, 0x07U, "8.6.1.8");
+  CONSTANT(REG_THRESHOLD_L, 0x08U, "8.6.1.9");
+  CONSTANT(REG_THRESHOLD_H, 0x09U, "8.6.1.10");
+  CONSTANT(REG_CONFIGURATION, 0x0AU, "8.6.1.11");
+  CONSTANT(REG_INT_CONFIGURATION, 0x0BU, "8.6.1.12");
+  CONSTANT(REG_FLAGS, 0x0CU, "8.6.1.13");
+  CONSTANT(REG_DEVICE_ID, 0x11U, "8.6.1.14");
+  CONSTANT(RESULT_RESET, 0x0000U, "8.6.1.1");
+  CONSTANT(RESULT_LSB_CRC_RESET, 0x0000U, "8.6.1.2");
+  CONSTANT(THRESHOLD_L_RESET, 0x0000U, "8.6.1.9");
+  CONSTANT(THRESHOLD_H_RESET, 0xBFFFU, "8.6.1.10");
+  CONSTANT(CONFIGURATION_RESET, 0x3208U, "8.6.1.11");
+  CONSTANT(INT_CONFIGURATION_RESET, 0x8011U, "8.6.1.12");
+  CONSTANT(FLAGS_RESET, 0x0000U, "8.6.1.13");
+  CONSTANT(DEVICE_ID_RESET, 0x0121U, "8.6.1.14");
+  CONSTANT(MASK_EXPONENT, 0xF000U, "8.6.1.1");
+  CONSTANT(MASK_RESULT_MSB, 0x0FFFU, "8.6.1.1");
+  CONSTANT(MASK_RESULT_LSB, 0xFF00U, "8.6.1.2");
+  CONSTANT(MASK_COUNTER, 0x00F0U, "8.6.1.2");
+  CONSTANT(MASK_CRC, 0x000FU, "8.6.1.2");
+  CONSTANT(BIT_EXPONENT, 12U, "8.6.1.1");
+  CONSTANT(BIT_RESULT_LSB, 8U, "8.6.1.2");
+  CONSTANT(BIT_COUNTER, 4U, "8.6.1.2");
+  CONSTANT(BIT_CRC, 0U, "8.6.1.2");
+  CONSTANT(MASK_THRESHOLD_EXPONENT, 0xF000U, "8.6.1.9");
+  CONSTANT(MASK_THRESHOLD_RESULT, 0x0FFFU, "8.6.1.9");
+  CONSTANT(BIT_THRESHOLD_EXPONENT, 12U, "8.6.1.9");
+  CONSTANT(THRESHOLD_EXPONENT_MAX, 15U, "8.6.1.9");
+  CONSTANT(THRESHOLD_RESULT_MAX, 4095U, "8.6.1.9");
+  CONSTANT(MASK_QWAKE, 0x8000U, "8.6.1.11");
+  CONSTANT(MASK_CONFIGURATION_RESERVED, 0x4000U, "8.6.1.11");
+  CONSTANT(MASK_RANGE, 0x3C00U, "8.6.1.11");
+  CONSTANT(MASK_CONVERSION_TIME, 0x03C0U, "8.6.1.11");
+  CONSTANT(MASK_MODE, 0x0030U, "8.6.1.11");
+  CONSTANT(MASK_LATCH, 0x0008U, "8.6.1.11");
+  CONSTANT(MASK_INT_POL, 0x0004U, "8.6.1.11");
+  CONSTANT(MASK_FAULT_COUNT, 0x0003U, "8.6.1.11");
+  CONSTANT(BIT_QWAKE, 15U, "8.6.1.11");
+  CONSTANT(BIT_RANGE, 10U, "8.6.1.11");
+  CONSTANT(BIT_CONVERSION_TIME, 6U, "8.6.1.11");
+  CONSTANT(BIT_MODE, 4U, "8.6.1.11");
+  CONSTANT(BIT_LATCH, 3U, "8.6.1.11");
+  CONSTANT(BIT_INT_POL, 2U, "8.6.1.11");
+  CONSTANT(BIT_FAULT_COUNT, 0U, "8.6.1.11");
+  CONSTANT(MASK_INTCFG_FIXED, 0xFFE0U, "8.6.1.12");
+  CONSTANT(INTCFG_FIXED_BITS, 0x8000U, "8.6.1.12");
+  CONSTANT(MASK_INT_DIR, 0x0010U, "8.6.1.12");
+  CONSTANT(MASK_INT_CFG, 0x000CU, "8.6.1.12");
+  CONSTANT(MASK_INTCFG_RESERVED, 0x0002U, "8.6.1.12");
+  CONSTANT(MASK_I2C_BURST, 0x0001U, "8.6.1.12");
+  CONSTANT(BIT_INT_DIR, 4U, "8.6.1.12");
+  CONSTANT(BIT_INT_CFG, 2U, "8.6.1.12");
+  CONSTANT(BIT_I2C_BURST, 0U, "8.6.1.12");
+  CONSTANT(MASK_FLAGS_RESERVED, 0xFFF0U, "8.6.1.13");
+  CONSTANT(MASK_OVERLOAD_FLAG, 0x0008U, "8.6.1.13");
+  CONSTANT(MASK_CONVERSION_READY_FLAG, 0x0004U, "8.6.1.13");
+  CONSTANT(MASK_FLAG_H, 0x0002U, "8.6.1.13");
+  CONSTANT(MASK_FLAG_L, 0x0001U, "8.6.1.13");
+  CONSTANT(MASK_DEVICE_ID_RESERVED, 0xC000U, "8.6.1.14");
+  CONSTANT(MASK_DIDL, 0x3000U, "8.6.1.14");
+  CONSTANT(MASK_DIDH, 0x0FFFU, "8.6.1.14");
+  CONSTANT(BIT_DIDL, 12U, "8.6.1.14");
+  CONSTANT(DIDL_EXPECTED, 0U, "8.6.1.14");
+  CONSTANT(DIDH_EXPECTED, 0x121U, "8.6.1.14");
+  CONSTANT(ONE_SHOT_STANDBY_US, 500U, "8.4.1");
+  CONSTANT(FORCED_AUTO_RANGE_EXTRA_US, 500U, "8.4.1");
+  CONSTANT(MICRO_LUX_NUMERATOR_PICOSTAR, 3125U, "8.4.5");
+  CONSTANT(MICRO_LUX_NUMERATOR_SOT_5X3, 4375U, "8.4.5");
+  CONSTANT(GENERAL_CALL_ADDRESS, 0x00U, "8.5.2.3");
+  CONSTANT(GENERAL_CALL_RESET, 0x06U, "8.5.2.3");
+  CONSTANT(SAMPLE_COUNT_MODULO, 16U, "8.3.3.1");
+  CONSTANT(SAMPLE_SLOT_COUNT, 4U, "8.3.4");
+  CONSTANT(BUS_TIMEOUT_MS, 28U, "8.5.1");
+
+  TEST_ASSERT_TRUE(cmd::LUX_LSB_PICOSTAR == 0.0003125f && cmd::LUX_LSB_SOT_5X3 == 0.0004375f);
+  // Table 8-4: conversion time of each code. Tables 8-5 and 8-6: effective bits. Table 8-3: ranges.
+  const uint32_t timeUs[] = {600, 1000, 1800, 3400, 6500, 12700,
+                             25000, 50000, 100000, 200000, 400000, 800000};
+  const uint32_t timeMs[] = {1, 1, 2, 4, 7, 13, 25, 50, 100, 200, 400, 800};
+  TEST_ASSERT_EQUAL_UINT32_ARRAY(timeUs, cmd::CONVERSION_TIME_US, 12);
+  TEST_ASSERT_EQUAL_UINT32_ARRAY(timeMs, cmd::CONVERSION_TIME_MS_CEIL, 12);
+  for (uint8_t i = 0; i < 12; ++i) TEST_ASSERT_EQUAL_UINT8(9 + i, cmd::CONVERSION_EFFECTIVE_BITS[i]);
+  const float pico[] = {328, 655, 1311, 2621, 5243, 10486, 20972, 41943, 83886};
+  const float sot[] = {459, 918, 1835, 3670, 7340, 14680, 29360, 58720, 117441};
+  TEST_ASSERT_EQUAL_FLOAT_ARRAY(pico, cmd::RANGE_FULL_SCALE_LUX_PICOSTAR, 9);
+  TEST_ASSERT_EQUAL_FLOAT_ARRAY(sot, cmd::RANGE_FULL_SCALE_LUX_SOT_5X3, 9);
+  TEST_ASSERT_EQUAL_UINT8(2, static_cast<uint8_t>(FaultCount::FAULTS_4));
+  TEST_ASSERT_EQUAL_UINT8(3, static_cast<uint8_t>(FaultCount::FAULTS_8));
+  TEST_ASSERT_EQUAL_UINT8(3, static_cast<uint8_t>(IntConfig::FIFO_FULL));
+  TEST_ASSERT_EQUAL_UINT8(12, static_cast<uint8_t>(Range::AUTO));
+}
+
 int main() {
   UNITY_BEGIN();
+  RUN_TEST(test_drv001_uncertain_reset_discards_measurement_state);
+  RUN_TEST(test_drv001_uncertain_reset_offline_and_cached_ready);
+  RUN_TEST(test_drv002_int_hint_probes_only_mode);
+  RUN_TEST(test_drv002_delayed_retake_never_returns_unread_result);
+  RUN_TEST(test_drv002_mode_probe_error_no_clock_and_consumed_control);
+  RUN_TEST(test_drv002_mode_completion_survives_counter_wrap);
+  RUN_TEST(test_drv003_typed_triggers_cannot_overlap);
+  RUN_TEST(test_drv004_split_pair_rejects_crc_valid_mix_before_publication);
+  RUN_TEST(test_drv004_guard_compares_entire_word_and_direct_fifo_pairs);
+  RUN_TEST(test_drv005_fifo_gate_starts_after_staged_write);
+  RUN_TEST(test_drv005_retry_and_sample_times_follow_transfers);
+  RUN_TEST(test_drv006_deadline_between_readiness_and_block);
+  RUN_TEST(test_drv007_typed_writes_keep_first_failure);
+  RUN_TEST(test_drv008_power_down_keeps_first_failure);
+  RUN_TEST(test_drv009_reconcile_mode_reported_by_sensor);
+  RUN_TEST(test_drv009_uncertain_trigger_reconciles_before_retrigger);
+  RUN_TEST(test_drv009_unproven_mode_probe_and_read_jobs);
+  RUN_TEST(test_drv009_possible_configuration_change_is_not_completion);
+  RUN_TEST(test_drv010_initial_low_write_has_no_replay_baseline);
+  RUN_TEST(test_drv011_threshold_exact_float_boundary);
+  RUN_TEST(test_drv012_old_flags_never_complete_a_pending_shot);
+  RUN_TEST(test_drv013_rejected_starts_and_competing_busy);
   RUN_TEST(test_blocking_wait_uses_elapsed_time_with_many_spins_per_millisecond);
   RUN_TEST(test_caller_clock_rebases_startup_and_survives_config_reapply);
   RUN_TEST(test_hook_clock_is_authoritative_for_poll_and_tick);
@@ -5568,7 +7085,7 @@ int main() {
   RUN_TEST(test_runtime_package_switch_rejects_picostar_with_int_hook);
   RUN_TEST(test_package_address_matrix);
   RUN_TEST(test_invalid_begin_after_success_resets_default_runtime);
-  RUN_TEST(test_begin_normalizes_offline_threshold_on_stored_copy);
+  RUN_TEST(test_offline_threshold_zero_switches_the_label_off);
   RUN_TEST(test_get_settings_is_cache_only_without_bus_io);
   RUN_TEST(test_begin_success_sets_ready_without_health_counts);
   RUN_TEST(test_update_health_ignores_in_progress);
@@ -5663,8 +7180,8 @@ int main() {
   RUN_TEST(test_fresh_crc_error_on_fresh_sample);
   RUN_TEST(test_try_read_propagates_readiness_i2c_error);
   RUN_TEST(test_read_blocking_propagates_readiness_i2c_error);
-  RUN_TEST(test_offline_blocks_normal_operation_without_bus_io);
-  RUN_TEST(test_failed_recover_from_offline_reasserts_latch_after_apply_failure);
+  RUN_TEST(test_offline_refuses_no_call);
+  RUN_TEST(test_failed_recover_counts_like_every_other_call);
   RUN_TEST(test_apply_config_fail_positions_track_partial_hardware_dirty);
   RUN_TEST(test_threshold_timeout_after_low_store_preserves_desired_settings);
   RUN_TEST(test_threshold_delivery_uncertainty_and_first_cause);
@@ -5686,12 +7203,30 @@ int main() {
   RUN_TEST(test_raw_register_access_before_begin_is_guarded_without_bus_io);
   RUN_TEST(test_raw_register_access_after_failed_begin_is_guarded_without_bus_io);
   RUN_TEST(test_raw_register_access_after_end_is_guarded_without_bus_io);
-  RUN_TEST(test_raw_register_access_offline_matches_normal_operation_without_bus_io);
   RUN_TEST(test_probe_without_begin_uses_raw_transport_when_cached_config_present);
   RUN_TEST(test_lux_to_threshold_rejects_non_finite_inputs);
   RUN_TEST(test_lux_to_threshold_rounding_and_out_of_range_policy);
   RUN_TEST(test_soft_reset_moves_driver_to_uninit);
   RUN_TEST(test_reset_and_reapply_restores_ready_and_config);
   RUN_TEST(test_raw_transport_rejects_invalid_buffers);
+  RUN_TEST(test_wait_limits_hold_for_clock_steps_back_and_for_49_days);
+  RUN_TEST(test_sample_age_of_an_older_time_is_zero);
+  RUN_TEST(test_blocking_wait_survives_a_clock_step_back);
+  RUN_TEST(test_fifo_gate_lasts_whole_clock_steps_plus_one);
+  RUN_TEST(test_fifo_gate_without_clock_hook_starts_with_the_next_time);
+  RUN_TEST(test_older_caller_time_starts_no_wait);
+  RUN_TEST(test_one_shot_that_never_ends_reports_timeout_once);
+  RUN_TEST(test_result_behind_a_slow_look_is_no_timeout);
+  RUN_TEST(test_continuous_mode_without_new_samples_reports_timeout);
+  RUN_TEST(test_tick_waits_after_a_failed_transfer);
+  RUN_TEST(test_flags_cleared_by_a_readiness_check_are_still_reported);
+  RUN_TEST(test_outputs_stay_unchanged_when_a_read_gives_nothing);
+  RUN_TEST(test_half_read_register_block_leaves_the_buffer_alone);
+  RUN_TEST(test_transfer_error_ends_a_read_job);
+  RUN_TEST(test_get_thresholds_does_not_replace_the_desired_ones);
+  RUN_TEST(test_failed_setters_keep_the_old_settings);
+  RUN_TEST(test_two_sensors_do_not_influence_each_other);
+  RUN_TEST(test_lux_units_have_literal_values);
+  RUN_TEST(test_command_table_matches_the_data_sheet);
   return UNITY_END();
 }

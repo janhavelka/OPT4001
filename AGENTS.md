@@ -220,7 +220,7 @@ State transitions:
 - `begin()` success -> READY
 - Any I2C failure in READY -> DEGRADED
 - Success in DEGRADED/OFFLINE -> READY
-- Failures reach `offlineThreshold` -> OFFLINE
+- Failures reach `offlineThreshold` -> OFFLINE. It is a label: no call is refused.
 - `end()` -> UNINIT
 
 ### Transport Wrapper Architecture

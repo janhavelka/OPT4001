@@ -197,9 +197,13 @@ struct Config {
   void* gpioUser = nullptr;
 
   // === Health Tracking ===
-  /// Consecutive tracked I2C failures required to latch OFFLINE. A value of 0
-  /// is normalized to 1 during bind()/begin().
+  /// Consecutive tracked I2C failures after which state() shows OFFLINE. This
+  /// is a label and refuses no call. 0 = never OFFLINE.
   uint8_t offlineThreshold = 5;
+
+  /// Step of the millisecond clock in 1..100 ms, for example 10 for a 100 Hz
+  /// tick. The wait for four new history slots lasts whole steps plus one.
+  uint32_t clockStepMs = 1;
 };
 
 }  // namespace OPT4001

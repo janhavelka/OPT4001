@@ -14,14 +14,20 @@ for timing, recovery and error handling.
 2. `bind()` and `begin()` accept only `POWER_DOWN` or `CONTINUOUS`.
    In power-down, call `startConversion()` or a blocking read helper for a
    one-shot. Writing a one-shot mode through `writeConfiguration()` also
-   triggers a conversion and returns `IN_PROGRESS`.
+   triggers a conversion and returns `IN_PROGRESS`. A pending confirmed shot
+   blocks another trigger. A successful setter that reapplies CONFIGURATION
+   or a successful `powerDown()` gives up the pending result.
 
 3. Fresh-sample readiness requires hardware evidence.
-   Elapsed conversion time is only a gate for bounded register polling. Fresh
-   reads require the conversion-ready flag or a sample-counter advance from the
-   last trusted fresh sample. A latched flag can outlive a conversion, so
-   a valid frame with the same counter is rejected even after power-down.
-   A polled SOT-5X3 INT level can prompt a counter check. It cannot reliably
+   A driver one-shot completes when the device clears CONFIGURATION bits 5:4
+   after a confirmed trigger (TI SBOS993A §8.4.1, Figure 8-3). An older
+   result can change the counter or set FLAGS. Neither proves completion.
+   If a write may have started or stopped a shot, the driver checks the mode
+   immediately on the next probe or trigger. Zero then leaves completion
+   unproven.
+   Continuous and externally triggered reads use FLAGS or a counter change.
+   They reject a repeated valid counter even after power-down.
+   A polled SOT-5X3 INT level can prompt a mode or counter check. It cannot reliably
    capture a roughly 1 µs conversion/FIFO pulse or distinguish another
    source holding a shared line asserted. The application owns any interrupt
    capture and signaling.

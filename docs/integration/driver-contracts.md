@@ -22,19 +22,25 @@ one place. Per-method contracts live as Doxygen comments in
   precondition failures do not update health.
 - While initialized, a tracked bus failure counts toward `offlineThreshold`.
   The state is `DEGRADED` below the threshold and `OFFLINE` at the threshold.
+  Zero switches the `OFFLINE` label off.
   A tracked success resets the consecutive count. During recovery, a successful
   ID read counts as a transfer success. An unexpected ID then counts as a
   separate device failure.
-- In `OFFLINE`, normal I2C calls are blocked. Raw `probe()`, manual
-  `recover()` and explicit reset paths can still access the bus.
+- `OFFLINE` is a label. No call is refused because of it, and the next good
+  transfer leads back to `READY`. The application decides how often it tries.
   `recover()` verifies the device ID and reapplies the desired configuration.
-  A failed recovery that began offline preserves the offline latch.
 - `softReset()`, `resetAndReapply()` and the staged reset job issue a
   bus-wide general call. A successful `softReset()` leaves the driver in
   `UNINIT`. Use a reset only if every device on the bus can tolerate it.
+  If the reset may have arrived despite an error, all three paths return
+  that error and mark the configuration dirty. The driver keeps the desired
+  settings. It drops the cached samples, counter baseline, pending shot,
+  readiness and burst framing. Fresh reads stay unavailable until a full
+  apply succeeds. Use `recover()`. Reset clears both result words to zero
+  (TI SBOS993A §8.5.2.3, p. 23 and §§8.6.1.1–2, p. 26).
 - `powerDown()` is the explicit error-reporting one-write shutdown. `end()`
-  intentionally retains its older best-effort raw power-down attempt and then
-  moves to `UNINIT`. Use `unbind()` when the owner requires a bus-silent path.
+  makes one power-down attempt in every state, ignores its result and moves to
+  `UNINIT`. Use `unbind()` when the owner requires a bus-silent path.
 
 ## Transport Status
 
@@ -70,61 +76,103 @@ for timing. Without the hook, the driver uses the last timestamp supplied to
 in-flight conversion's start to delay its timing gate conservatively. Cached
 sample and health timestamps are not rebased: a pre-clock zero stamp means the
 event time is unknown, not that the event occurred at the first observation.
-Unsigned age calculations from those stamps are not measured event ages and
-can wrap. Supply time before synchronous work when event ages matter. Later
+Ages calculated from those stamps are not measured event ages. Supply time before synchronous work when event ages matter. Later
 synchronous calls use the last observed caller time. Feed that clock regularly
 when relying on timing gates. Pass the same clock domain to `sampleAgeMs()`.
 The age query does not update the driver's clock.
 
+All waits, limits and ages use one rule. A reading up to 60 s older than the
+start counts as no time passed: the clock was adjusted, or a task handed over
+an older value. Every other distance is time that passed, also beyond 25 and
+35 days. `tick()` and `poll()` ignore a caller time up to 60 s older than the
+newest one. Call the driver at least once in 49 days.
+
 Before any time source is available, synchronous nonblocking readiness helpers
 can still inspect hardware evidence, but cannot enforce conversion or retry
-gates. Repeated `conversionReady()` calls can therefore repeatedly consume
-clear-on-read FLAGS until a trusted sample counter exists. Provide `nowMs`, or
+gates. Outside a pending one-shot, repeated `conversionReady()` calls may
+consume clear-on-read FLAGS until a trusted counter exists. Provide `nowMs`, or
 establish and regularly advance the caller clock, to bound that polling. Blocking
 helpers require `Config::nowMs`. Each wait-loop observation subtracts the
-unsigned clock delta from the remaining budget or expires the wait before
+time passed from the remaining budget or expires the wait before
 another probe. This covers the full range through `UINT32_MAX` even if a
-clock step skips the deadline. Successive observations must be less than
-2^32 ms apart. A separate guard reports `INVALID_CONFIG` if the clock
+clock step skips the deadline. A separate guard reports `INVALID_CONFIG` if the clock
 does not advance within 1,000,000 consecutive loop observations. That guard is
 a broken-clock fail-safe, not a portable measure of elapsed time. The clock
 must meet this progress contract; a cooperative hook that blocks for a scheduler
 tick is recommended on the supported examples.
 
-With a clock, a successful probe that finds no ready sample delays the next
-probe by `max(1, conversionTimeMs / 16)` ms without restarting the conversion.
+The driver reads the clock after the final configuration or trigger write,
+after a readiness probe and after a sample transfer. The conversion gate,
+retry interval and sample age start at those respective times. A successful
+probe that finds no ready sample delays the next probe by
+`max(1, conversionTimeMs / 16)` ms when a clock is available.
 Poll read jobs have a limit of
 `4 * getOneShotBudgetMs(ONE_SHOT_FORCED_AUTO) + 1000` milliseconds from their
-first poll, including time spent awaiting owner scheduling. A lost one-shot
-completion is also abandoned after that bound when the driver services it or
-tries to start another conversion. Abandonment releases software state without
-cancelling a physical conversion. Each I2C callback remains bounded
-by the transport timeout, so a wait deadline can be exceeded by an in-flight
-transaction and scheduling delay.
+first poll, including time spent awaiting owner scheduling. Each read job
+checks the deadline before each transfer, even in a batch. A transfer already
+in flight may finish late and count. The transport timeout still applies.
+The same bound limits a confirmed one-shot. The first read after it returns
+`TIMEOUT`, also if `tick()` found the end. `startConversion()` can start the
+next one. Expiry gives up the wait without claiming a result or cancelling
+the physical conversion. In continuous mode a read returns `TIMEOUT` if the
+bound passed and 16 checks in a row found no new sample. One check proves
+nothing, because the counter repeats after 16 conversions. Then the wait
+starts again.
+
+`tick()` sends at most one transfer. After a failed one it waits for the
+retry interval, so a dead bus does not cost one transport timeout per loop.
 
 ## Freshness And Samples
 
-- Fresh samples require hardware evidence: `CONVERSION_READY_FLAG` or output
-  counter advance. A polled SOT-5X3 INT level is only a hint to check the counter,
-  never proof that a conversion completed.
+TI SBOS993A (revised December 2022), §8.4.1 and Figure 8-3, pp. 13–14,
+and §8.6.1.11, p. 30, describe register triggers. The sensor ignores an
+overlapping trigger. It clears CONFIGURATION bits 5:4 after the measurement.
+
+For a pending driver one-shot, readiness checks read CONFIGURATION (0x0A)
+after the time gate or a SOT-5X3 INT hint. A nonzero mode keeps the shot
+pending. Zero after a confirmed trigger proves completion even if the
+counter has wrapped. Neither a changed counter nor a ready flag identifies
+this shot. This rule also applies to `tick()`, blocking reads and poll jobs.
+Reading FLAGS still clears the hardware flags.
+
+`startConversion()` and a typed one-shot `writeConfiguration()` return
+`BUSY` while a confirmed shot is pending. A successful setter that reapplies
+CONFIGURATION or a successful `powerDown()` gives up the pending result.
+Read it first if it matters. Observing completion releases the shot before
+frame retrieval. Cancelling a read job at that point can leave an unread
+result. Starting a new shot discards that evidence.
+
+If a failed trigger may have arrived, the shot is pending but unconfirmed.
+The same rule applies if another CONFIGURATION write may have interrupted
+it, including a raw write. The next readiness check or trigger request reads
+0x0A immediately. A nonzero mode confirms activity in the reported mode.
+A new trigger returns `BUSY`. Zero ends the wait without proving a result.
+Readiness is false, a read job ends with `MEASUREMENT_NOT_READY`, and a new
+start can write its trigger at once. A failed mode read returns its error
+and leaves the shot unresolved. A local refusal or address NACK on the
+initial trigger creates no pending shot.
+
+Continuous mode and power-down without a pending shot use FLAGS and the
+counter. This includes external triggers on SOT-5X3. INT may prompt a
+counter check. It cannot prove freshness.
+
 - `readBurst()` synchronously returns the newest sample plus three FIFO
   history slots. Use `startReadBurst()` and `poll()` when a shared bus
   requires a callback budget.
 - `readSampleSlot(0)` keeps fresh-current-sample semantics.
 - `readSampleSlot(1..3)` reads FIFO shadow slots directly and does not require
   or consume a fresh-current-sample token.
-- After a valid freshness baseline exists, readiness probes use the counter and
-  leave FLAGS untouched. Before that baseline exists, FLAGS supplies the initial
-  completion evidence after the conversion gate.
-- `FLAGS` reads are clear-on-read. Any API path that reads `FLAGS` can consume
-  that latched hardware view.
+- For continuous or external conversions, the first readiness probe after
+  the gate uses FLAGS. Once a trusted counter exists, probes leave FLAGS
+  untouched.
+- `FLAGS` reads are clear-on-read. A readiness check of the driver keeps the
+  overload and threshold bits it has seen. The next `readFlags()` or
+  `readFlagsRaw()` adds them to the value of the register, and `clearFlags()`
+  drops them. `readRegister16()` and `readRegisters()` return only the register.
 
-Typed and raw FLAGS reads preserve an observed conversion-ready bit in software;
-a subsequent read of cleared FLAGS does not erase that evidence. Valid samples
-with the same counter as the last accepted fresh sample are still rejected.
-With a trusted counter, a captured flag can prompt a frame read but cannot
-end a pending one-shot on its own. The driver waits for a changed counter or
-an accepted frame. Rejecting a duplicate leaves the one-shot pending.
+Outside a pending shot or uncertain reset, typed and raw FLAGS reads preserve
+a set ready bit. A subsequent read of cleared FLAGS keeps that evidence. A valid
+frame with the last accepted counter is still rejected on this path.
 The counter wraps every 16 conversions, so a complete missed wrap cannot be
 distinguished from no new conversion while preserving latched FLAGS. An old
 ready flag can also remain set after a counter-based read. Use
@@ -138,6 +186,12 @@ external trigger. [TI SBOS993A](https://www.ti.com/lit/ds/symlink/opt4001.pdf),
 §8.4.1 and §8.6.1.13, Figure 8-36, specify clearing ready on a read or a
 nonzero write to FLAGS. They leave retention across a CONFIGURATION write
 unspecified. The driver needs no additional FLAGS read in either case.
+
+In continuous mode "fresh" means "not read before". The first fresh sample
+after a setter can still be one measured with the old settings. To be sure,
+read and discard samples for one conversion time, or measure in power-down
+with `startConversion()` after the setter. In one frame of `readBurst()` the
+history slots can come from before a change in the same way.
 
 A failed `recover()` preserves the counter and cached sample. A new binding,
 reset or successful recovery starts a new sequence so the first conversion
@@ -169,11 +223,14 @@ Sole-owner integrations should keep the default budget of one callback per
 owner poll. Larger budgets are bounded diagnostic batching and intentionally
 allow multiple callbacks in one `poll()` call.
 
+When idle, `lastPollStatus()` and `poll()` report the most recent job status,
+including a rejected start. During a job, a competing start returns `BUSY`
+and leaves the active job's status unchanged.
+
 While a poll job is active, `tick()` skips readiness I2C. Synchronous fresh
-reads check initialization, the offline latch and poll ownership in that
-order before consulting readiness or waiting. An unfinished attach returns
-`NOT_INITIALIZED`, an offline driver returns `OFFLINE` even during a reset
-job, and an online driver with an active job returns `BUSY`. A blocking read
+reads check initialization and poll ownership in that order before consulting
+readiness or waiting. An unfinished attach returns `NOT_INITIALIZED` and any
+other active job returns `BUSY`. A blocking read
 can still wait for an existing one-shot when no poll job owns it.
 
 Cancellation is bus-silent. If confirmed configuration or reset writes may
@@ -184,9 +241,13 @@ Both poll read jobs require confirmed hardware burst mode. Otherwise the
 start call returns `INVALID_CONFIG`. In power-down, the driver also needs a
 pending one-shot or captured readiness. An idle start returns
 `MEASUREMENT_NOT_READY`. In continuous mode with `IntConfig::FIFO_FULL`,
-`startReadBurst()` jobs wait four conversion periods even with cached
-readiness. An elapsed read-job deadline returns `TIMEOUT` and releases
-`pollBusy()`.
+`startReadBurst()` jobs wait four conversion periods after the final write
+or last consumption, even with cached readiness or an INT hint
+(SBOS993A Table 8-2, p. 16). Only time shows that the history is new, so this
+wait lasts whole steps of `Config::clockStepMs` that cover four conversions,
+plus one step. Without a clock hook it starts with the next time handed to
+`poll()` or `tick()`. An elapsed read-job deadline returns `TIMEOUT`
+and releases `pollBusy()`.
 
 ## Burst Framing And Consistency
 
@@ -204,25 +265,29 @@ reset or unexpected register changes.
 The driver does not add a redundant configuration read to every data transfer
 or claim to exclude an asynchronous power fault during a transfer.
 
-With burst disabled, `readBurst()` assembles eight register reads and checks the
-newest counter once more. A detected shift returns `MEASUREMENT_NOT_READY` and
-does not publish that frame as the cached burst. This bounded check cannot prove
-an atomic snapshot: a full modulo-16 wrap or a torn register pair can escape it,
-and a CRC check is not collision-free. Keep CRC verification enabled and choose
-bus speed/conversion cadence appropriate to the transfer duration. Inspect each
-slot's `crcValid` when a CRC warning is returned.
+With burst disabled, a pair takes three reads in LSB/CRC, MSB, LSB/CRC
+order. A history frame takes nine reads. The driver reads the newest LSB/CRC
+word, newest MSB, three history pairs and newest LSB/CRC again. If the two
+guard words differ, the driver returns `MEASUREMENT_NOT_READY` and preserves
+output, cache, baseline and readiness. Retry once the window is stable.
+Equal words cannot prove atomicity. A full counter wrap can escape detection
+and CRCs can collide (SBOS993A §8.3.4 and Figure 8-14). With burst enabled
+the data transfer still takes one transaction.
 
 ## Dirty Configuration
 
 Multi-register configuration writes can partially reach hardware. The driver
 tracks dirty hardware/cache state when a failure occurs after a partial write.
-This includes uncertain delivery of a changed first low threshold on either
-threshold-setting path. A timeout, bus fault, generic I2C error or data NACK
-can leave the sensor changed. Replaying the same low value, refusing a write
-locally or receiving an address NACK on the first write leaves a clean
+An uncertain `writeConfiguration()`, `writeIntConfiguration()` or `powerDown()`
+also marks settings dirty. The desired settings stay unchanged. A timeout,
+bus fault, generic I2C error or data NACK can follow delivery. Even the first
+low threshold write can mark settings dirty in `begin()` or staged attach.
+Only an initialized driver can treat the same low value as a replay.
+Local refusal or an address NACK on the first write leaves a clean
 configuration clean. An address NACK still counts as a transport failure.
 On error the desired thresholds stay unchanged. Call `recover()` to reapply
-them before using `getThresholds()`, which replaces them with hardware values.
+them. `getThresholds()` only reads the sensor and never changes the desired
+values.
 Successful raw writes to configuration, INT configuration or thresholds also
 mark the settings dirty. Dirty state survives register reads and bus-silent
 rebinding. A successful full configuration application during `begin()`,
@@ -242,6 +307,9 @@ the reason.
 - Numeric helpers validate exponent, mantissa, range, and threshold fields
   before shifting.
 - Lux and threshold helpers use wider intermediates where required.
+- `luxToThreshold()` accepts the rounded maximum from `thresholdToLux({15, 4095})`.
+  The limits are 15,028,716 lx for DTS and 10,734,797 lx for YMN. The next
+  larger float returns `INVALID_PARAM` (SBOS993A §8.4.5, equations 6–10, p. 18).
 - Full-scale helpers return rounded nominal datasheet values, not exact numeric
   saturation bounds. Convert the maximum mantissa/exponent when an exact bound
   is needed. Invalid conversion-time helpers return zero as a sentinel; public

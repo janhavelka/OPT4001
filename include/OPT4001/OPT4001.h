@@ -17,7 +17,7 @@ enum class DriverState : uint8_t {
   UNINIT,   ///< No active device, including a pending attach.
   READY,    ///< Driver is initialized and has no consecutive I2C failures.
   DEGRADED, ///< Driver is initialized with failures below the offline threshold.
-  OFFLINE   ///< Consecutive I2C failures reached the configured threshold.
+  OFFLINE   ///< Consecutive I2C failures reached the threshold. A label, no call is refused.
 };
 
 /// Return a stable library-owned name for a driver state.
@@ -48,9 +48,7 @@ struct Sample {
   uint32_t mantissa = 0;
   /// Linear ADC codes (`mantissa << exponent`) after bounds validation.
   uint32_t adcCodes = 0;
-  /// 4-bit hardware sample counter; wraps modulo 16. A changed counter is
-  /// freshness evidence, while a duplicate counter means duplicate data or an
-  /// unobserved full wrap.
+  /// The 4-bit counter wraps modulo 16. A change can predate a pending shot.
   uint8_t counter = 0;
   /// Received 4-bit CRC nibble from `RESULT_LSB_CRC[3:0]`.
   uint8_t crc = 0;
@@ -61,6 +59,9 @@ struct Sample {
 };
 
 /// Four-deep burst frame ordered newest to oldest within the history window.
+/// After power-up or a reset the slots hold zeros until four measurements have
+/// ended. Such a slot reads as a valid 0 lux sample with counter 0. The counter
+/// cannot always tell it from a dark one, so count the measurements since then.
 ///
 /// `newest` maps to RESULT registers 0x00/0x01. `fifo0`, `fifo1`, and `fifo2`
 /// map to FIFO shadow pairs 0x02/0x03, 0x04/0x05, and 0x06/0x07. Each `Sample`
@@ -162,10 +163,9 @@ struct SettingsSnapshot {
   uint8_t lastCounter = 0;
   uint32_t lastAdcCodes = 0;
   float lastLux = 0.0f;
-  /// True when a multi-register hardware update may have partially applied and
-  /// hardware may not match the cached configuration. Clear with successful
-  /// full config re-apply through recover(), resetAndReapply(), or a full
-  /// configuration write path.
+  /// True when hardware may differ from the desired settings. This includes
+  /// uncertain single writes, partial updates, raw writes and reset errors.
+  /// A successful full configuration application clears it.
   bool hardwareConfigDirty = false;
   /// Original status that first marked `hardwareConfigDirty`; `OK` means an
   /// intentional successful raw register write made the cache relationship
@@ -185,9 +185,44 @@ struct SettingsSnapshot {
 ///
 /// Normal tracked I2C requires successful begin() or completion of the
 /// attach job. In UNINIT these operations return Err::NOT_INITIALIZED.
-/// In OFFLINE they return Err::OFFLINE without bus access. Explicit probe(),
-/// recover(), softReset() and resetAndReapply() can still use the bus.
-/// startResetAndReapply() schedules the reset, and poll() performs the I2C.
+/// OFFLINE is a label for the application: the driver refuses no call in it.
+///
+/// Times: a reading up to 60 s older than the start of a wait counts as no time
+/// passed. Look at a running wait at least once in 49.7 days minus 60 s, later
+/// the 32-bit time repeats. A call without its own time limit takes at most its
+/// number of transfers times Config::i2cTimeoutMs, plus the time by which the
+/// adapter can pass that limit: recover(), begin() and resetAndReapply() 5
+/// transfers, a setter of a CONFIGURATION or INT field 4, setThresholds() and
+/// getThresholds() 2, readSample() 2 and readBurst() 2, without burst mode 4
+/// and 10. readRegisters() needs one per register without burst mode.
+///
+/// Calls that write to the chip. All registers are volatile: there is no wear,
+/// no write limit and no permanent function. A power cycle restores the reset
+/// values. A failed write has an unknown effect, see hardwareConfigDirty().
+/// Every other public call writes nothing, but each read of FLAGS clears it.
+///
+/// | Call | Writes | Undo |
+/// | --- | --- | --- |
+/// | begin(), recover() | Both thresholds, INT configuration and CONFIGURATION | The same with other settings |
+/// | startAttach() | Later by poll(): as begin() | As begin() |
+/// | poll() | The writes of the active job, listed at its start call | See the start call |
+/// | startReadSample(), startReadBurst() | Nothing, poll() only reads | Not needed |
+/// | startConfigureMeasurement(), configureMeasurement() | All four registers with the new fields | The same call with the old values |
+/// | setRange(), setConversionTime(), setMode(), setQuickWake() | All four registers | The same call with the old value |
+/// | setInterruptLatch(), setInterruptPolarity(), setFaultCount() | All four registers | The same call with the old value |
+/// | setIntDirection(), setIntConfig(), setBurstMode() | All four registers | The same call with the old value |
+/// | enableThresholdInterrupt(), enableThresholdInterruptLux() | All four registers | setIntConfig(), setIntDirection(), setThresholds() |
+/// | enableConversionReadyInterrupt(), enableFifoFullInterrupt() | All four registers | setIntConfig(), setIntDirection() |
+/// | setThresholds(), setThresholdsLux(), restoreDefaultThresholds() | Both thresholds | setThresholds() with the old values |
+/// | writeConfiguration(), writeConfig() | CONFIGURATION, also a one-shot trigger | The same call with the old value |
+/// | writeIntConfiguration(), writeIntConfig() | INT configuration | The same call with the old value |
+/// | startConversion() | CONFIGURATION with a one-shot mode | powerDown() gives the shot up |
+/// | readBlocking(), readFreshBlocking(), readBlockingLux() | As startConversion(), nothing in continuous mode | As startConversion() |
+/// | powerDown(), end() | CONFIGURATION with power-down | setMode(), or begin() after end() |
+/// | clearConversionReadyFlag() | FLAGS, clears the ready flag | None, the next measurement sets it |
+/// | writeRegister16(), writeRegister() | The given register, without checks | recover() |
+/// | softReset() | Reset of every device on the bus that supports the general call | begin() for this chip, each other driver for its own |
+/// | resetAndReapply(), startResetAndReapply() | As softReset(), then all four registers | Each other driver for its own chip |
 class OPT4001 {
 public:
   OPT4001() = default;
@@ -211,19 +246,22 @@ public:
   void unbind();
   bool isBound() const { return _bound; }
   /// Initialize the driver, verify Device ID, and apply the supplied config.
-  /// Config application writes multiple registers. If a later write fails after
-  /// earlier writes reached hardware, `hardwareConfigDirty()` may be set even
-  /// though the driver remains `UNINIT`; retry with a caller-owned corrected
-  /// config after the bus is healthy. Validation failure resets the previous
+  /// A failed apply leaves the driver in UNINIT. Even the first threshold
+  /// write marks hardwareConfigDirty() if it may have reached the device.
+  /// Retry after the bus is healthy. Validation failure resets the previous
   /// binding as documented by bind(). Normal tracked I2C remains unavailable
   /// until initialization succeeds.
   Status begin(const Config& config);
   /// Advance conversion timing/poll state. Elapsed time is only a poll gate;
   /// readiness is reported only after hardware evidence is observed. After the
-  /// timing gate, `tick()` may perform tracked I2C readiness polling, which can
-  /// update health and latch `OFFLINE`; poll errors are retained in health state
-  /// rather than returned because `tick()` is void. No I2C is attempted while
-  /// `UNINIT` or `OFFLINE`.
+  /// timing gate or an INT hint, tick() may check readiness by I2C.
+  /// An unconfirmed trigger permits an immediate mode check. Polling updates
+  /// health; poll errors are retained in health state rather than returned
+  /// because `tick()` is void. After a failed transfer tick() waits
+  /// max(1, conversionTimeMs / 16) ms before the next one. A one-shot that does
+  /// not end within its limit is given up, and the next fresh read returns
+  /// TIMEOUT once. No I2C is attempted while `UNINIT` or during a poll job.
+  /// Without Config::nowMs a time up to 60 s older than the newest one is ignored.
   /// Config::nowMs is authoritative when configured. Otherwise tick()/poll()
   /// feed one caller clock: an in-flight conversion's start timestamp is
   /// rebased on its first observation, which only ever delays a timing gate.
@@ -234,8 +272,8 @@ public:
   /// from that unknown epoch with unsigned wraparound; this is not a measured
   /// acquisition age. Rebasing would instead make an old sample look recent.
   void tick(uint32_t nowMs);
-  /// Best-effort shutdown. Attempts a raw power-down write only when initialized
-  /// and online, ignores that write status, then clears runtime state and moves
+  /// Best-effort shutdown. Attempts a raw power-down write only when
+  /// initialized, ignores that write status, then clears runtime state and moves
   /// the driver to `UNINIT`. The validated transport/configuration remains bound
   /// for a later `startAttach()`; call `unbind()` for a bus-silent full release.
   void end();
@@ -243,12 +281,14 @@ public:
   /// Start a five-instruction attach job: one DEVICE_ID read followed by four
   /// configuration writes. `poll(nowMs)` defaults to at most one transport
   /// callback, allowing a sole bus-owner task to budget attachment precisely.
-  /// Call `bind()` first. Completion moves the driver to READY.
+  /// Call `bind()` first. Completion moves the driver to READY. The first
+  /// threshold write has the same dirty-state rules as begin().
   Status startAttach();
 
   /// Explicit, error-reporting power down. Performs one tracked CONFIGURATION
-  /// write and updates the cached mode/runtime state only after success.
-  /// Keeps the trusted fresh counter to reject a retained result.
+  /// write. Success gives up a pending one-shot result and keeps the trusted
+  /// counter. Uncertain delivery keeps the desired mode, marks settings dirty
+  /// and requires a mode check before crediting a pending conversion.
   Status powerDown();
 
   bool isInitialized() const { return _initialized; }
@@ -257,7 +297,7 @@ public:
   // === Diagnostics (probe uses raw transport, recover uses tracked transport) ===
   /// Probe the currently cached transport/address using raw I2C without
   /// requiring a successful lifecycle and without updating health, runtime
-  /// state, or driver state. This can touch I2C even while `OFFLINE`. Requires
+  /// state, or driver state. Requires
   /// configured I2C callbacks in the cached config. A successful probe means the
   /// DEVICE_ID register pattern is exactly the expected OPT4001 value; it is not
   /// optical or measurement-path validation. Transport statuses are returned
@@ -270,21 +310,22 @@ public:
   /// writes, partial multi-register application, brownout, or external reset.
   /// Success re-applies cached configuration, clears dirty config state, and
   /// returns to `READY`. Success starts a new counter sequence to support
-  /// external resets. Failure preserves duplicate detection. An originally `OFFLINE`
-  /// driver remains latched offline unless recovery fully succeeds.
+  /// external resets. Failure preserves duplicate detection.
   Status recover();
   /// Perform the documented general-call reset (address 0x00, data 0x06).
-  /// This is bus-wide, can touch I2C while `OFFLINE`, and leaves the driver in
-  /// `UNINIT` state on success.
+  /// This is bus-wide and leaves the driver in
+  /// `UNINIT` state on success. All reset paths return the transport error on
+  /// uncertain delivery. They keep desired settings, mark them dirty and drop
+  /// measurement state and burst framing. Fully reapply before fresh reads.
   Status softReset();
-  /// General-call reset followed by re-applying the cached configuration. This
-  /// can touch I2C while `OFFLINE`.
+  /// General-call reset followed by re-applying the cached configuration.
+  /// See softReset() for uncertain delivery.
   Status resetAndReapply();
   Status readDeviceId(uint16_t& value);
   Status readDeviceId(DeviceIdInfo& out);
   Status getSettings(SettingsSnapshot& out) const;
   /// True when hardware may differ from the desired configuration, including
-  /// uncertain delivery of a changed first threshold or a raw register write.
+  /// uncertain delivery of a reset, configuration or initial threshold write.
   /// Persists across reads and bind(). Full reapplication or unbind() clears it.
   bool hardwareConfigDirty() const { return _hardwareConfigDirty; }
   /// First status that marked `hardwareConfigDirty()`; `OK` means an intentional
@@ -323,9 +364,12 @@ public:
   uint32_t totalSuccess() const { return _totalSuccess; }
 
   // === Measurement API ===
-  /// Trigger a one-shot. An unresolved earlier one-shot can be retriggered after
-  /// 4 * getOneShotBudgetMs(ONE_SHOT_FORCED_AUTO) + 1000 ms since its start.
-  /// This abandons driver wait state, not an in-flight hardware conversion.
+  /// Trigger a one-shot. A pending shot returns BUSY. If delivery was uncertain,
+  /// first read CONFIGURATION. A nonzero mode confirms activity and returns BUSY.
+  /// Zero allows a new trigger immediately. A read error leaves the shot unresolved.
+  /// A confirmed wait expires after 4 * getOneShotBudgetMs(ONE_SHOT_FORCED_AUTO)
+  /// + 1000 ms. Expiry neither proves completion nor cancels hardware. The next
+  /// start works, and a fresh read reports the expiry once with TIMEOUT.
   Status startConversion();
   Status startConversion(Mode mode);
   /// Run the active poll-chunked job for at most `maxInstructions` I2C
@@ -335,11 +379,15 @@ public:
   /// ready. Use `pollBusy()` to distinguish an active job from idle state.
   /// Clock selection follows tick(). Read jobs return TIMEOUT after
   /// 4 * getOneShotBudgetMs(ONE_SHOT_FORCED_AUTO) + 1000 ms from first poll().
-  /// Failed readiness probes retry at max(1, conversionTimeMs / 16) ms.
+  /// The deadline is checked before each transfer. An in-flight transfer may
+  /// finish late. Gates, retries and samples use time after the relevant I2C.
+  /// A successful probe with no result delays retry by max(1, conversionTimeMs / 16) ms.
   Status poll(uint32_t nowMs, uint8_t maxInstructions = 1);
   /// @return true while a poll-chunked sample/config/reset job is active.
   bool pollBusy() const;
-  /// Last status produced by `poll()` or a `start*()` poll job method.
+  /// Last poll or poll-job start status, including a rejected start while idle.
+  /// An idle poll() returns this status. A competing start returns BUSY and
+  /// leaves the active job's status unchanged.
   Status lastPollStatus() const { return _lastPollStatus; }
   /// Start a poll-chunked fresh newest-sample read. The job uses the burst
   /// RESULT/FIFO block path and caches `newest`; retrieve it with
@@ -359,26 +407,34 @@ public:
   Status startConfigureMeasurement(Range range, ConversionTime time, Mode mode,
                                    bool quickWake = false);
   /// Start a poll-chunked general-call reset plus cached-configuration reapply.
-  /// The reset remains bus-wide; each reset/apply write is one instruction.
+  /// Each bus-wide reset or apply write costs one instruction. See softReset()
+  /// for uncertain delivery.
   Status startResetAndReapply();
   /// Cancel an active poll-chunked job without touching I2C. Cancellation is
   /// idempotent when idle. If confirmed configuration/reset writes may have
   /// partially applied, the cache/hardware relationship is marked dirty.
   Status cancelPollJob();
   /// Status-returning fresh-readiness check.
-  /// Synchronous fresh reads check initialization, the offline latch and
-  /// poll ownership before consulting cached evidence or waiting. Rejection
-  /// returns NOT_INITIALIZED, OFFLINE or BUSY respectively and leaves ready false.
-  /// Before a valid counter baseline exists, this reads clear-on-read FLAGS
-  /// after the conversion gate, consuming latched threshold flags. Thereafter
-  /// counter probes preserve FLAGS. Polled INT is a hint for a counter probe,
-  /// never proof of freshness; its brief pulses can be missed.
+  /// Synchronous fresh reads check initialization and poll ownership before
+  /// consulting cached evidence or waiting. Rejection returns NOT_INITIALIZED
+  /// or BUSY respectively and leaves ready false.
+  /// A pending one-shot uses CONFIGURATION bits 5:4 after the gate or an INT
+  /// hint. Only a confirmed trigger followed by mode zero proves completion.
+  /// After uncertain delivery the first check is immediate. Zero then ends
+  /// the wait without a result. A poll read job returns MEASUREMENT_NOT_READY.
+  /// Without a pending shot the first probe uses clear-on-read FLAGS after
+  /// the gate. Later counter probes preserve FLAGS. INT is only a hint.
+  /// A wait has the limit of startConversion() and then returns TIMEOUT once. In
+  /// continuous mode it counts from the last fresh sample or setting, and the
+  /// driver must also have looked 16 times in a row without a new counter.
+  /// Without any clock there is no limit.
   /// Without Config::nowMs and before the first tick()/poll() timestamp,
   /// conversion/retry timing gates are disabled; repeated checks may repeatedly
   /// read clear-on-read FLAGS. Supply and advance a clock to throttle probes.
   /// @param[out] ready True when evidence permits a frame read. A retained
   /// flag can still yield MEASUREMENT_NOT_READY if the frame is a duplicate.
-  /// @return Status::Ok() with ready=false when no sample is ready; transport errors are returned
+  /// @return Status::Ok() with ready=false when no sample is ready; transport
+  /// errors and TIMEOUT are returned
   Status conversionReady(bool& ready);
   /// Convenience readiness check with the same clock/FLAGS behavior as the
   /// Status-returning overload. Transport/poll errors are collapsed to false.
@@ -387,23 +443,27 @@ public:
   /// the latest register contents and may return the same sample repeatedly.
   /// Callers that need newly completed conversions should use readSample(),
   /// tryReadFreshSample(), or readFreshBlocking().
+  /// A split pair that changes during the read returns MEASUREMENT_NOT_READY.
   /// Invalid exponents always return CRC_ERROR, regardless of verifyCrc, with
   /// raw fields preserved, adcCodes = 0, and lux = NaN. crcValid still reports
   /// the received checksum comparison independently of exponent validity.
   Status readLatestSample(Sample& out);
-  /// Read a fresh sample. Freshness requires hardware evidence: ready flag,
-  /// or a changed sample counter after a previous
-  /// fresh sample. Returns `MEASUREMENT_NOT_READY` when no fresh evidence exists.
+  /// Read a fresh sample using conversionReady() evidence. One-shot completion
+  /// proves freshness even if the 4-bit counter has wrapped. Without burst mode
+  /// the driver reads LSB/CRC, MSB, then LSB/CRC. A mismatch returns
+  /// MEASUREMENT_NOT_READY and preserves output, cache, counter and readiness.
   /// On `OK` or `CRC_ERROR`, readiness is cleared and the cache updates. Only a
   /// counter from a CRC-valid sample with a valid exponent updates the freshness
   /// baseline, even with CRC reporting disabled; the same conversion may be
-  /// returned again after a frame warning.
-  /// Equal valid counters are conservatively rejected, even with a ready flag:
-  /// a latched flag can describe an already consumed counter-based sample.
+  /// returned again after a frame warning. Every other status leaves `out` alone.
+  /// Outside a confirmed one-shot, equal valid counters are rejected even
+  /// with a ready flag. That flag can describe an already consumed result.
   /// This check survives same-device mode and configuration changes.
   /// Exactly 16 (or a multiple of 16) conversions between reads can alias;
   /// readLatestSample() is available when duplicate acceptance is intentional.
-  /// Resolving the initial ready flag consumes clear-on-read threshold flags.
+  /// Resolving the initial ready flag reads FLAGS. The next readFlags() still
+  /// reports the overload and threshold flags that this read cleared, but a
+  /// latched INT output has let go.
   Status readSample(Sample& out);
   /// Read a fresh four-sample history frame in RESULT, FIFO0, FIFO1, FIFO2 order.
   ///
@@ -420,10 +480,9 @@ public:
   /// with uncertain writes/reset attempts disabling burst framing until proven
   /// again. External register changes require readback or recover(); the driver
   /// does not monitor out-of-band writes or brownouts continuously.
-  /// Without burst framing, slots span separate transactions. A final counter
-  /// reread rejects detected FIFO movement with MEASUREMENT_NOT_READY. This is
-  /// not an atomic snapshot: counter wrap, guard corruption, and a torn newest
-  /// pair remain possible; pair CRC checking should remain enabled.
+  /// Without burst framing, nine transfers bracket the newest MSB and three
+  /// history pairs with two reads of the newest LSB/CRC word. A mismatch has
+  /// the same effect as in readSample(). Equal words cannot prove atomicity.
   Status readBurst(BurstFrame& out);
   /// Read one slot from the 4-deep history window: 0 = newest RESULT, 1 = FIFO0,
   /// 2 = FIFO1, 3 = FIFO2. Slot 0 consumes freshness; slots 1-3 are direct FIFO
@@ -433,11 +492,15 @@ public:
   /// True after at least one sample has been cached. Cached samples are
   /// convenience data and are not proof of freshness.
   bool hasSample() const { return _lastSampleValid; }
+  /// Fresh samples given out since bind(), also by poll jobs. A cached sample is
+  /// new if this number has changed. Wraps at UINT32_MAX.
+  uint32_t freshSampleCount() const { return _freshSampleCount; }
   uint32_t sampleTimestampMs() const;
   /// Age of the cached sample in milliseconds.
   /// @param nowMs Current timestamp in the driver's selected clock domain.
   /// This query never updates the driver clock.
-  /// @return `nowMs - sampleTimestampMs()` when a sample exists, otherwise 0
+  /// @return `nowMs - sampleTimestampMs()` when a sample exists, otherwise 0;
+  /// also 0 for a nowMs up to 60 s older than the sample
   uint32_t sampleAgeMs(uint32_t nowMs) const;
   /// Fresh lux read using `readSample()` semantics. On `CRC_ERROR`, the decoded
   /// output is still written and freshness is consumed.
@@ -454,11 +517,15 @@ public:
   /// configured, is called between polls. On `CRC_ERROR`, sample/lux output is
   /// still populated. A timeout does not cancel an in-flight hardware one-shot;
   /// later readiness polling may still consume that conversion.
-  /// A pending one-shot can be awaited. If the adapter refuses a new start
-  /// with BUSY, the caller receives that status immediately.
+  /// A pending one-shot uses the same mode check as conversionReady().
+  /// If the adapter refuses a new start with BUSY, the caller receives
+  /// that status immediately.
   /// @pre `Config::nowMs` must be configured, monotonic, and non-blocking.
-  /// Consecutive wait-loop observations must be less than 2^32 ms apart.
-  /// The full uint32_t timeout range is supported across clock wrap.
+  /// Consecutive wait-loop observations must be less than 2^32 - 60000 ms apart.
+  /// The longest time is timeoutMs plus the transfers of one start (2) and of the
+  /// last look (see readSample()), each with Config::i2cTimeoutMs.
+  /// The full uint32_t timeout range is supported across clock wrap. A measurement
+  /// that never ends gives TIMEOUT earlier, at the limit named at startConversion().
   /// It must advance within 1,000,000 consecutive unchanged-clock loop
   /// iterations, otherwise INVALID_CONFIG is returned. This fail-safe cannot
   /// distinguish a stopped clock from a slower-than-contracted clock.
@@ -481,14 +548,14 @@ public:
   // === Flags / Status ===
   /// Read FLAGS register. Register 0x0C is clear-on-read; this clears the
   /// device's latched FLAGS view, including conversion-ready and threshold flags.
-  /// The driver captures conversion-ready evidence before the hardware clear.
-  /// Once a trusted counter exists, a captured flag alone cannot release a
-  /// pending one-shot because the flag may predate the conversion.
+  /// The driver captures a set ready bit unless a one-shot is pending or
+  /// a reset is uncertain. An older flag cannot complete a pending shot.
+  /// The result also holds the overload and threshold flags that an earlier
+  /// readiness check of the driver has cleared in the chip.
   /// Raw reads of 0x0C or raw blocks spanning 0x0C have the same hardware side
   /// effect.
   Status readFlags(Flags& out);
-  /// Raw FLAGS read with the same clear-on-read hardware side effect; ready
-  /// evidence is captured set-only, just as with typed readFlags().
+  /// The word of readFlags(), with the same side effects.
   Status readFlagsRaw(uint16_t& value);
   /// Clear CONVERSION_READY_FLAG only by writing a non-zero value to 0x0C; this
   /// clears driver readiness evidence for the pending conversion.
@@ -503,6 +570,7 @@ public:
   /// INT is an open-drain SOT_5X3-only signal. The application owns pullups,
   /// GPIO setup, ISR attachment, ISR-to-task signaling, debouncing, and pin
   /// lifetime; the driver only samples the configured `gpioRead` hook.
+  /// `asserted` is false after every error.
   Status readIntPinAsserted(bool& asserted) const;
 
   // === Configuration ===
@@ -514,6 +582,12 @@ public:
   Status setPackageVariant(PackageVariant variant);
   PackageVariant getPackageVariant() const { return _config.packageVariant; }
 
+  /// A successful setter that reapplies CONFIGURATION during a one-shot
+  /// gives up that result. Read the shot before changing settings to keep it.
+  /// Continuous mode: fresh means not read before, not measured after the last
+  /// setting. A result that ended unread before a setter can be the next fresh
+  /// sample. Its lux value is right, because the sample holds its own exponent.
+  /// Read and drop one sample after the setter to get only newer ones.
   Status setRange(Range range);
   Range getRange() const { return _config.range; }
 
@@ -554,7 +628,9 @@ public:
   /// Uncertain delivery of a changed low value or failure after the low write
   /// marks hardware dirty. On failure the desired thresholds stay unchanged.
   Status setThresholds(const Threshold& low, const Threshold& high);
-  /// Read threshold registers from hardware and refresh the cached thresholds.
+  /// Read the threshold registers. The desired thresholds stay, so recover()
+  /// writes those of the last successful setter even if the chip lost them.
+  /// Both outputs stay unchanged if a read fails.
   Status getThresholds(Threshold& low, Threshold& high);
   Status getThresholdsLux(float& lowLux, float& highLux);
   Status setThresholdsLux(float lowLux, float highLux);
@@ -580,9 +656,15 @@ public:
 
   Status readConfiguration(uint16_t& value);
   Status readConfiguration(ConfigurationInfo& out);
+  /// One-shot modes trigger a conversion. A confirmed pending shot returns
+  /// BUSY without a write. Uncertain delivery follows startConversion() rules.
+  /// Failed writes preserve desired settings and mark them dirty if delivery
+  /// was possible. A successful stable mode gives up any pending shot.
   Status writeConfiguration(uint16_t value);
   Status readIntConfiguration(uint16_t& value);
   Status readIntConfiguration(IntConfigurationInfo& out);
+  /// Uncertain delivery marks settings dirty and withdraws burst framing.
+  /// Desired settings change only on success.
   Status writeIntConfiguration(uint16_t value);
   Status readConfig(uint16_t& value) { return readConfiguration(value); }
   Status writeConfig(uint16_t value) { return writeConfiguration(value); }
@@ -592,24 +674,26 @@ public:
   // === Raw Register Access ===
   /// Read a contiguous byte window from public 16-bit registers.
   /// Requires initialization via begin() or completed attach. Rejects blocks
-  /// spanning reserved register gaps before I2C. Returns `OFFLINE` without
-  /// I2C while `OFFLINE`. Reads spanning FLAGS register 0x0C clear its
-  /// latched view. With burst mode
+  /// spanning reserved register gaps before I2C. Reads spanning FLAGS
+  /// register 0x0C clear its latched view and return the word of the chip,
+  /// without the bits that readFlags() adds. With burst mode
   /// disabled, one bounded two-byte transaction is used per register instead
   /// of relying on hardware pointer auto-increment.
-  /// Full FLAGS words capture readiness set-only. An odd burst read ending at
+  /// An odd burst read ending at
   /// the FLAGS high byte cannot capture the unread low-byte ready bit. Full
   /// INT_CONFIGURATION words also refresh the observed burst framing bit.
+  /// `buf` stays unchanged if any transfer fails.
   Status readRegisters(uint8_t startReg, uint8_t* buf, size_t len);
   /// Read one public 16-bit register. Requires initialization. Returns
   /// `NOT_INITIALIZED` without I2C while `UNINIT`. Reserved addresses are
-  /// rejected before I2C. Returns `OFFLINE` without I2C while `OFFLINE`.
+  /// rejected before I2C. FLAGS as for readRegisters().
   Status readRegister16(uint8_t reg, uint16_t& value);
   /// Write one public 16-bit register. Requires initialization. Returns
   /// `NOT_INITIALIZED` without I2C while `UNINIT`. Reserved addresses are
-  /// rejected before I2C. Returns `OFFLINE` without I2C while `OFFLINE`. Raw
+  /// rejected before I2C. Raw
   /// writes can make cached settings dirty; use typed setters or recover after
   /// diagnostic writes that change configuration, INT settings or thresholds.
+  /// A possible CONFIGURATION write during a shot makes completion uncertain.
   Status writeRegister16(uint8_t reg, uint16_t value);
   Status readRegister(uint8_t reg, uint16_t& value) { return readRegister16(reg, value); }
   Status writeRegister(uint8_t reg, uint16_t value) { return writeRegister16(reg, value); }
@@ -623,7 +707,7 @@ public:
   float adcCodesToLux(uint32_t adcCodes) const;
   /// Decode result exponent/mantissa to linear ADC codes.
   /// Valid result exponents are 0..8 and mantissa is 20 bits
-  /// (`0x00000..0xFFFFF`). Invalid inputs return `INVALID_PARAM`.
+  /// (`0x00000..0xFFFFF`). Invalid inputs return `INVALID_PARAM` and write 0.
   Status rawToAdcCodes(uint8_t exponent, uint32_t mantissa, uint64_t& adcCodes) const;
   /// Status-returning raw result-to-lux conversion. On invalid input, writes
   /// quiet NaN to `lux` and returns `INVALID_PARAM`.
@@ -662,10 +746,11 @@ public:
   uint32_t getOneShotBudgetUs(Mode mode) const;
   uint32_t getOneShotBudgetMs(Mode mode) const;
   /// Encode lux to the nearest representable exponent/result threshold value.
-  /// Rejects negative, non-finite, and out-of-range lux values.
+  /// Rejects negative, non-finite and out-of-range lux values. The upper bound
+  /// is the package's rounded thresholdToLux({15, 4095}), inclusive.
   Status luxToThreshold(float lux, Threshold& out) const;
   /// Decode a threshold register to exact linear ADC codes in a 64-bit container.
-  /// Formula: `result << (8 + exponent)`.
+  /// Formula: `result << (8 + exponent)`. Writes 0 for an invalid threshold.
   Status thresholdToAdcCodes(const Threshold& threshold, uint64_t& adcCodes) const;
   /// Compatibility threshold decode. Saturates at UINT32_MAX instead of wrapping.
   uint32_t thresholdToAdcCodes(const Threshold& threshold) const;
@@ -686,8 +771,6 @@ private:
     IDLE,
     READ_DEVICE_ID,
     WAIT_READY,
-    READ_FLAGS,
-    READ_COUNTER,
     READ_BURST_BLOCK,
     WRITE_RESET,
     WRITE_THRESHOLD_L,
@@ -712,47 +795,50 @@ private:
   Status _writeRegister16Tracked(uint8_t reg, uint16_t value);
   Status _readRegister16Raw(uint8_t reg, uint16_t& value);
   Status _readSampleAt(uint8_t msbReg, Sample& out);
+  Status _readGuardedRegisters(uint8_t msbReg, uint16_t* words, uint8_t count);
+  Status _decodeBurstRegisters(const uint16_t* regs, BurstFrame& out) const;
   Status _decodeSampleRegisters(uint16_t resultReg, uint16_t lsbCrcReg, Sample& out) const;
   Status _readBurstBlockTracked(BurstFrame& out);
 
   // === Health Tracking ===
   Status _updateHealth(const Status& st);
   Status _recordFailure(const Status& st);
-  void _reassertOfflineLatch();
 
   // === Internal Helpers ===
   Status _writeThresholds(Threshold low, Threshold high);
   Status _applyConfig();
   Status _applyConfig(const Threshold& low, const Threshold& high);
   Status _startReadJob(PollJob job);
-  Status _pollReadJob(uint32_t nowMs, uint8_t& remainingInstructions);
-  Status _pollConfigJob(uint32_t nowMs, uint8_t& remainingInstructions);
-  Status _pollResetAndReapplyJob(uint32_t nowMs, uint8_t& remainingInstructions);
+  Status _pollReadJob(uint8_t& remainingInstructions);
+  Status _pollConfigJob(uint8_t& remainingInstructions);
+  Status _pollResetAndReapplyJob(uint8_t& remainingInstructions);
   Status _finishPollJob(const Status& st);
   Status _pollInProgressStatus(const char* message) const;
   bool _pollReadGateElapsed(uint32_t nowMs) const;
-  uint32_t _pollContinuousGateMs() const;
+  bool _fifoGateApplies() const;
+  bool _timeKnown() const;
+  void _startWait();
+  bool _expireWait(uint32_t nowMs);
   uint32_t _readTimeoutMs() const;
   bool _readinessRetryElapsed(uint32_t nowMs) const;
-  void _armReadinessRetry(uint32_t nowMs);
-  /// Latch readiness evidence from any source. In one-shot modes the device
-  /// auto-clears OPERATING_MODE when the conversion completes, so proven
-  /// readiness also releases driver-side one-shot ownership.
-  void _latchReadinessEvidence(bool counterAdvanced);
+  bool _readinessProbeDue(uint32_t nowMs) const;
+  void _armReadinessRetry();
+  Status _probeReadiness();
+  Status _checkOneShotStart();
+  void _recordOneShot(Mode mode, bool unproven);
+  void _observeRegister(uint8_t reg, uint16_t value);
   void _captureReadinessFromFlags(uint16_t raw);
-  void _finishApplyConfig(uint32_t nowMs);
+  void _finishApplyConfig();
   void _markHardwareConfigDirty(const Status& st);
   void _clearHardwareConfigDirty();
   void _clearRuntimeState();
   void _clearMeasurementState();
   void _cacheSampleAt(const Sample& sample, uint32_t nowMs);
-  void _markFreshSampleConsumedAt(const Sample& sample, uint32_t nowMs);
   uint16_t _buildConfigurationRegister(Mode mode) const;
   uint16_t _buildConfigurationRegister(const Config& config, Mode mode) const;
   uint16_t _buildIntConfigurationRegister() const;
   uint16_t _buildIntConfigurationRegister(const Config& config) const;
   Status _validateDeviceId(uint16_t raw) const;
-  Status _pollConversionReadyFlag(bool& ready);
   Status _refreshReadinessEvidence(bool& ready);
   bool _intFreshEvidenceAsserted() const;
   bool _sampleCounterIsFresh(uint8_t counter) const;
@@ -772,10 +858,10 @@ private:
   bool _bound = false;
   bool _initialized = false;
   DriverState _driverState = DriverState::UNINIT;
-  bool _allowOfflineI2c = false;
   bool _hardwareConfigDirty = false;
   Status _hardwareConfigDirtyError = Status::Ok();
   bool _hwBurstEnabled = false;
+  bool _resetUncertain = false;
   uint32_t _hostMs = 0;
   bool _timeBaseValid = false;
 
@@ -794,11 +880,18 @@ private:
   uint32_t _readinessRetryMs = 0;
   bool _readinessRetryArmed = false;
   uint32_t _conversionStartMs = 0;
+  bool _waitNeedsTime = false;   // The wait starts with the next time given by the caller.
+  bool _waitExpired = false;     // tick() gave up a one-shot, the next read reports it.
+  uint8_t _staleLooks = 0;       // Looks in a row without a new sample.
+  uint16_t _keptFlags = 0;       // Status flags that a readiness check has cleared.
+  uint32_t _freshSampleCount = 0;
   uint32_t _lastSampleTimestampMs = 0;
   Sample _lastSample{};
   BurstFrame _lastBurst{};
   bool _lastBurstValid = false;
   Mode _pendingMode = Mode::POWER_DOWN;
+  bool _oneShotUnproven = false;
+  bool _oneShotReady = false;
   bool _lastFreshCounterValid = false;
   uint8_t _lastFreshCounter = 0;
 

@@ -101,7 +101,7 @@ void setup() {
 }
 
 void loop() {
-  if (sensor.isInitialized() && sensor.state() != OPT4001::DriverState::OFFLINE) {
+  if (sensor.isInitialized()) {
     OPT4001::Sample sample;
     const auto status = sensor.readBlocking(sample, 500);
     if (status.ok()) {
@@ -114,9 +114,9 @@ void loop() {
 }
 ```
 
-This example skips failed or suspect readings and stops reading if the
-driver goes offline. A deployed application should schedule bounded recovery
-after checking the bus. The example adapter relies on the Wire timeout set
+This example prints failed reads and tries again. After the sensor lost power
+or the bus failed, call `recover()` to write the settings again. The example
+adapter relies on the Wire timeout set
 by the bus owner. On ESP32, Wire result 2 can indicate several failures,
 so the adapter reports `I2C_ERROR` and preserves the code in `Status::detail`.
 
@@ -130,11 +130,19 @@ so the adapter reports `I2C_ERROR` and preserves the code in `Status::detail`.
 | Read from RAM | `getLastSample()` returns the last cached decode, including warning frames. Check `crcValid` and the exponent before use. |
 | Read history | `readBurst()` returns RESULT, FIFO0, FIFO1 and FIFO2 in newest-first order. `readSampleSlot(0)` requires freshness. Slots 1–3 read history directly. |
 
-**Freshness.** Initial readiness comes from FLAGS. Subsequent probes look
-for a changed 4-bit sample counter. A sampled INT level can prompt a check.
-A valid frame with an unchanged counter is rejected even if a ready flag
-survived an earlier read. Exactly 16 missed conversions can look like no
-change. Reading FLAGS consumes latched status, including threshold flags.
+**Freshness.** For a pending one-shot, the driver checks CONFIGURATION
+bits 5:4. The sensor clears them on completion. An old ready flag or changed
+counter cannot finish that shot. A second trigger returns `BUSY` while the
+shot is pending. A successful setter that reapplies CONFIGURATION or a
+successful `powerDown()` gives up that result. Read it first to keep it.
+Fresh means "not read before". In continuous mode the first fresh sample
+after a new setting can still be one measured with the old setting.
+
+Continuous and externally triggered reads start with FLAGS and then use the
+4-bit sample counter. They reject a repeated valid counter. Exactly 16 missed
+conversions can look like no change. INT can prompt a check. Reading FLAGS
+clears it in the sensor. If a readiness check did that, the next `readFlags()`
+still reports the overload and threshold bits it saw.
 
 **CRC and numeric results.** Check the operation status before using an
 output. `CRC_ERROR` carries decoded data. Inspect each slot of a burst.
@@ -149,6 +157,12 @@ one-shots, `startConversion()` returns `IN_PROGRESS` on acceptance. Use
 Allow extra time for range changes, bus traffic and scheduling. A blocking
 timeout covers the wait after starting a conversion. Even a zero timeout
 can issue the start write. A pending transfer may finish after the deadline.
+If a failed trigger may have arrived, the next check or start reads the mode
+immediately. A nonzero mode confirms activity. Zero allows a new start
+without crediting a result to the failed trigger. A read returns `TIMEOUT`
+once if no measurement arrives within four one-shot times plus one second.
+Set `Config::clockStepMs` if the clock advances in steps above 1 ms, for
+example 10 for a FreeRTOS tick clock at 100 Hz.
 
 | CLI index | Conversion setting | Time (µs) | Rounded up (ms) | Effective bits |
 | ---: | --- | ---: | ---: | ---: |
@@ -184,26 +198,31 @@ the same driver. Keep driver calls out of ISRs.
    the cached burst. Handle other errors before scheduling more work.
 
 Poll read jobs require confirmed hardware burst mode. Synchronous reads also
-work without it, using separate register transfers. A final counter check
-can detect a moving FIFO window but cannot guarantee an atomic snapshot.
+work without it. They compare the LSB/CRC word before and after the other
+register reads. A change returns `MEASUREMENT_NOT_READY`. Equal words cannot
+guarantee an atomic snapshot. A rejected job start updates `lastPollStatus()`
+and idle `poll()`. A competing start leaves the active job's status intact.
 
 ## Diagnostics and recovery
 
 - `probe()` checks the full `DEVICE_ID` word (`0x0121`) without changing
   health. A mismatched ID returns `DEVICE_ID_MISMATCH` with the raw word in
   `detail`. A transport failure retains the adapter's status.
-- Tracked failures move the driver from `READY` to `DEGRADED` and eventually
-  `OFFLINE`. Normal I2C calls then stop. Use `recover()` to verify identity and
-  reapply the desired configuration. Successful recovery resets the freshness
+- Failed transfers in a row move the driver from `READY` to `DEGRADED` and
+  at `offlineThreshold` to `OFFLINE`. Both are labels: no call is refused, and
+  the next good transfer leads back to `READY`. `recover()` checks the identity
+  and writes the desired configuration again. It also resets the freshness
   baseline, so a retained sample may repeat.
 - Check `hardwareConfigDirty()` and `hardwareConfigDirtyError()` after raw
-  writes or failed configuration updates. Even the first changed threshold
-  may have reached the sensor before a timeout.
+  writes or failed configuration updates. A timeout can follow delivery of
+  a single configuration write, power-down or the first threshold at attach.
 - `powerDown()` reports write errors. `end()` attempts best-effort shutdown.
   `unbind()` releases the binding without I2C.
 - **General-call reset affects the entire bus.** Use `softReset()`,
   `resetAndReapply()` or `startResetAndReapply()` only when all devices
-  tolerate address `0x00` and command `0x06`.
+  tolerate address `0x00` and command `0x06`. If delivery is uncertain,
+  the driver drops measurement state and burst framing. Use `recover()` to
+  reapply the desired settings before fresh reads.
 
 See the [driver contracts](docs/integration/driver-contracts.md) for clock
 ownership, recovery, cancellation and numeric limits. The application handles

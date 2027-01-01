@@ -32,8 +32,14 @@ do not represent published releases.
 - The application supplies the time base. Blocking helpers require
   `Config::nowMs`. Other operations can use timestamps supplied to `tick()`
   or `poll()`. A poll defaults to at most one transport callback.
-- Normal tracked I2C stops when health reaches `OFFLINE`. The application
-  controls recovery. `probe()` remains independent of health.
+- `OFFLINE` is a label. No call is refused because of it, a good transfer
+  leads back to `READY`, and `offlineThreshold = 0` switches the label off.
+  The application controls recovery. `probe()` remains independent of health.
+- A fresh read returns `TIMEOUT` once if no measurement arrives within four
+  one-shot times plus one second.
+- `getThresholds()` only reads. It no longer replaces the desired thresholds.
+- Burst jobs with `IntConfig::FIFO_FULL` wait one clock step longer. Set the
+  new `Config::clockStepMs` if the clock advances in steps above 1 ms.
 - Burst framing follows the last confirmed hardware setting. Synchronous
   reads fall back to individual registers if burst mode is uncertain.
   Poll read jobs require confirmed burst mode.
@@ -54,19 +60,34 @@ do not represent published releases.
 - Preserve the trusted sample counter through power-down, same-device
   reconfiguration and failed recovery. A stale flag cannot complete a new
   one-shot or make the previous valid sample fresh again.
-- Release pending one-shots when the counter advances. Respect conversion
-  and FIFO-full timing gates even with an asserted INT pin or cached evidence.
-- Check initialization, offline state and poll ownership before synchronous
+- Confirm one-shot completion from CONFIGURATION. Ignore stale FLAGS and
+  counters during the shot. Reject overlapping triggers and check uncertain
+  writes before retriggering. A successful setter that reapplies CONFIGURATION
+  or a successful `powerDown()` gives up the pending result.
+- Keep waits, limits and ages correct if the clock steps back by up to 60 s and
+  for intervals above 25 days. Ignore an older time handed to `tick()`.
+- Report overload and threshold flags that a readiness check of the driver has
+  cleared with the next `readFlags()`.
+- Leave all output arguments unchanged if a read fails or finds nothing new.
+- Wait between two checks of `tick()` after a failed transfer.
+- Drop measurement state and burst framing after an uncertain general-call
+  reset. Require full reapplication before fresh reads.
+- Time gates, retries and samples from transfer completion. Check the read
+  deadline before each transfer. Keep the four-period FIFO gate with cached
+  readiness or an INT hint.
+- Report rejected poll-job starts when idle. Preserve an active job's status.
+- Reject the next float above each package's maximum lux threshold.
+- Check initialization and poll ownership before synchronous
   fresh reads. Propagate readiness failures and expire waits across clock
   wrap, including the maximum timeout. Preserve pre-clock sample timestamps.
 - Reject invalid ranges, numeric inputs and overflowing register windows.
   Decode every burst slot and report invalid exponents with `CRC_ERROR` even
   when checksum warnings are disabled. Keep suspect frames out of the
   trusted counter baseline.
-- Detect movement during non-burst history reads. Preserve observed readiness
-  across clear-on-read FLAGS access and reject unsupported PicoStar INT use.
-- Retain the desired thresholds and record the first uncertain write,
-  including a timeout on the first changed register.
+- Compare complete LSB/CRC words around split sample and history reads.
+  Preserve readiness on movement. Reject unsupported PicoStar INT use.
+- Retain desired settings and record the first uncertain write, including
+  typed configuration, power-down and the initial low threshold.
 - Restore previous CLI profiles after failed changes, reject truncated
   commands and validate measurement arguments. Finish Arduino watch sessions
   after the last failed readiness check and avoid restoring uncaptured

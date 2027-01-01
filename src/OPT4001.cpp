@@ -117,8 +117,6 @@ static constexpr uint8_t THRESHOLD_SHIFT_BASE = 8U;
 static constexpr uint64_t THRESHOLD_ADC_CODES_MAX =
     static_cast<uint64_t>(cmd::THRESHOLD_RESULT_MAX)
     << (THRESHOLD_SHIFT_BASE + cmd::THRESHOLD_EXPONENT_MAX);
-// Allows thresholdToLux(max) float round-trip while still rejecting clearly high inputs.
-static constexpr double THRESHOLD_ADC_FLOAT_GUARD_CODES = 4096.0;
 
 float invalidLuxValue() {
   return std::numeric_limits<float>::quiet_NaN();
@@ -137,8 +135,18 @@ uint32_t ceilUsToMs(uint32_t microseconds) {
 // The clock contract requires progress within this many consecutive observations.
 static constexpr uint32_t CLOCK_STALL_ITERATIONS = 1000000U;
 
-Status offlineStatus() {
-  return Status::Error(Err::OFFLINE, "Driver is offline; call recover()");
+static constexpr uint32_t CLOCK_STEP_MAX_MS = 100U;
+
+// Looks in a row without a new sample before continuous mode reports TIMEOUT.
+// One look proves nothing: after 16 unread conversions the counter is equal.
+static constexpr uint8_t STALE_LOOKS = 16U;
+
+// Milliseconds since startMs. A reading up to 60 s older than the start counts
+// as zero. Every other distance is time that has passed, also past 2^31 ms.
+uint32_t elapsedSince(uint32_t nowMs, uint32_t startMs) {
+  static constexpr uint32_t OLDER_READING_MS = 60000U;
+  const uint32_t elapsedMs = nowMs - startMs;
+  return elapsedMs > UINT32_MAX - OLDER_READING_MS ? 0U : elapsedMs;
 }
 
 bool mergeSampleDecodeStatus(Status& aggregate, const Status& slotStatus) {
@@ -157,24 +165,6 @@ bool mergeSampleDecodeStatus(Status& aggregate, const Status& slotStatus) {
   return false;
 }
 
-class ScopedOfflineI2cAllowance {
-public:
-  explicit ScopedOfflineI2cAllowance(bool& flag, bool allow) : _flag(flag), _old(flag) {
-    _flag = allow;
-  }
-
-  ~ScopedOfflineI2cAllowance() {
-    _flag = _old;
-  }
-
-  ScopedOfflineI2cAllowance(const ScopedOfflineI2cAllowance&) = delete;
-  ScopedOfflineI2cAllowance& operator=(const ScopedOfflineI2cAllowance&) = delete;
-
-private:
-  bool& _flag;
-  bool _old;
-};
-
 }  // namespace
 
 // ============================================================================
@@ -189,7 +179,6 @@ Status OPT4001::bind(const Config& suppliedConfig) {
   _bound = false;
   _initialized = false;
   _driverState = DriverState::UNINIT;
-  _allowOfflineI2c = false;
   _finishPollJob(Status::Ok());
   // A bus-silent bind cannot repair an already uncertain hardware/cache relation.
   _hwBurstEnabled = false;
@@ -203,6 +192,7 @@ Status OPT4001::bind(const Config& suppliedConfig) {
   _consecutiveFailures = 0;
   _totalFailures = 0;
   _totalSuccess = 0;
+  _freshSampleCount = 0;
 
   if (config.i2cWrite == nullptr || config.i2cWriteRead == nullptr) {
     return Status::Error(Err::INVALID_CONFIG, "I2C callbacks required");
@@ -212,6 +202,9 @@ Status OPT4001::bind(const Config& suppliedConfig) {
   }
   if (config.i2cTimeoutMs == 0) {
     return Status::Error(Err::INVALID_CONFIG, "I2C timeout must be > 0");
+  }
+  if (config.clockStepMs == 0 || config.clockStepMs > CLOCK_STEP_MAX_MS) {
+    return Status::Error(Err::INVALID_CONFIG, "Clock step must be 1..100 ms");
   }
   if (!isValidAddress(config.i2cAddress, config.packageVariant)) {
     return Status::Error(Err::INVALID_CONFIG, "Invalid I2C address for package");
@@ -243,10 +236,6 @@ Status OPT4001::bind(const Config& suppliedConfig) {
   }
 
   _config = config;
-  if (_config.offlineThreshold == 0) {
-    _config.offlineThreshold = 1;
-  }
-
   _bound = true;
   return Status::Ok();
 }
@@ -259,7 +248,6 @@ void OPT4001::unbind() {
   _bound = false;
   _initialized = false;
   _driverState = DriverState::UNINIT;
-  _allowOfflineI2c = false;
   _finishPollJob(Status::Ok());
   _clearHardwareConfigDirty();
   _clearRuntimeState();
@@ -270,6 +258,7 @@ void OPT4001::unbind() {
   _consecutiveFailures = 0;
   _totalFailures = 0;
   _totalSuccess = 0;
+  _freshSampleCount = 0;
 }
 
 Status OPT4001::begin(const Config& config) {
@@ -296,41 +285,25 @@ Status OPT4001::begin(const Config& config) {
 void OPT4001::tick(uint32_t nowMs) {
   _observeHostMs(nowMs);
   nowMs = _nowMs();
-  if (!_initialized) {
-    return;
-  }
-  if (_driverState == DriverState::OFFLINE) {
-    return;
-  }
-  if (_pollJob != PollJob::NONE) {
+  if (!_initialized || _pollJob != PollJob::NONE || !_conversionStarted || _conversionReady) {
     return;
   }
 
-  if (_config.mode == Mode::CONTINUOUS) {
-    if (!_conversionReady && (nowMs - _conversionStartMs) >= getConversionTimeMs()) {
-      bool ready = false;
-      (void)_refreshReadinessEvidence(ready);
-    }
+  if (_readinessRetryElapsed(nowMs) && _readinessProbeDue(nowMs) && !_probeReadiness().ok()) {
+    // A dead bus must not cost one transfer timeout in every loop pass.
+    _armReadinessRetry();
     return;
   }
-
-  const uint32_t elapsedMs = nowMs - _conversionStartMs;
-  if (!_conversionStarted || elapsedMs < getOneShotBudgetMs(_pendingMode)) {
-    return;
-  }
-
-  bool ready = false;
-  (void)_refreshReadinessEvidence(ready);
-  if (_conversionStarted && elapsedMs >= _readTimeoutMs()) {
-    // An unread flag may be stale. Expire ownership without dropping evidence.
-    _conversionStarted = false;
-    _pendingMode = Mode::POWER_DOWN;
+  // The next read reports the end of the wait. In continuous mode that read
+  // finds the limit itself.
+  if (!_conversionReady && _pendingMode != Mode::POWER_DOWN && _expireWait(nowMs)) {
+    _waitExpired = true;
   }
 }
 
 void OPT4001::end() {
   (void)cancelPollJob();
-  if (_initialized && _driverState != DriverState::OFFLINE) {
+  if (_initialized) {
     const uint16_t powerDownCfg = _buildConfigurationRegister(Mode::POWER_DOWN);
     const uint8_t payload[3] = {
       cmd::REG_CONFIGURATION,
@@ -342,20 +315,19 @@ void OPT4001::end() {
 
   _initialized = false;
   _driverState = DriverState::UNINIT;
-  _allowOfflineI2c = false;
   _finishPollJob(Status::Ok());
   _clearRuntimeState();
 }
 
 Status OPT4001::startAttach() {
-  if (!_bound) {
-    return Status::Error(Err::NOT_BOUND, "Driver not bound");
-  }
-  if (_initialized) {
-    return Status::Error(Err::BUSY, "Driver already initialized");
-  }
   if (_pollJob != PollJob::NONE) {
     return Status::Error(Err::BUSY, "Poll job already active");
+  }
+  if (!_bound) {
+    return _lastPollStatus = Status::Error(Err::NOT_BOUND, "Driver not bound");
+  }
+  if (_initialized) {
+    return _lastPollStatus = Status::Error(Err::BUSY, "Driver already initialized");
   }
 
   _pollTargetConfig = _config;
@@ -378,6 +350,9 @@ Status OPT4001::powerDown() {
   const uint16_t configReg = _buildConfigurationRegister(Mode::POWER_DOWN);
   Status st = _writeRegister16Tracked(cmd::REG_CONFIGURATION, configReg);
   if (!st.ok()) {
+    if (writeMayHaveReachedDevice(st.code)) {
+      _markHardwareConfigDirty(st);
+    }
     return st;
   }
   _config.mode = Mode::POWER_DOWN;
@@ -403,24 +378,14 @@ Status OPT4001::recover() {
     return Status::Error(Err::NOT_INITIALIZED, "Driver not initialized");
   }
 
-  const bool startedOffline = (_driverState == DriverState::OFFLINE);
-  ScopedOfflineI2cAllowance allowOfflineI2c(_allowOfflineI2c, true);
-
   uint16_t deviceId = 0;
   Status st = readDeviceId(deviceId);
   if (!st.ok()) {
-    if (startedOffline) {
-      _reassertOfflineLatch();
-    }
     return st;
   }
   st = _validateDeviceId(deviceId);
   if (!st.ok()) {
-    st = _recordFailure(st);
-    if (startedOffline) {
-      _reassertOfflineLatch();
-    }
-    return st;
+    return _recordFailure(st);
   }
 
   st = _applyConfig();
@@ -428,8 +393,6 @@ Status OPT4001::recover() {
     // Recovery may follow an external reset. Only a completed recovery
     // starts a new counter sequence.
     _lastFreshCounterValid = false;
-  } else if (startedOffline) {
-    _reassertOfflineLatch();
   }
   return st;
 }
@@ -440,7 +403,6 @@ Status OPT4001::softReset() {
   }
 
   const uint8_t payload[1] = {cmd::GENERAL_CALL_RESET};
-  ScopedOfflineI2cAllowance allowOfflineI2c(_allowOfflineI2c, true);
   Status st = _i2cWriteTrackedAddr(cmd::GENERAL_CALL_ADDRESS, payload, sizeof(payload));
   if (!st.ok()) {
     return st;
@@ -459,7 +421,6 @@ Status OPT4001::resetAndReapply() {
 
   const Config savedConfig = _config;
   const uint8_t payload[1] = {cmd::GENERAL_CALL_RESET};
-  ScopedOfflineI2cAllowance allowOfflineI2c(_allowOfflineI2c, true);
   Status st = _i2cWriteTrackedAddr(cmd::GENERAL_CALL_ADDRESS, payload, sizeof(payload));
   if (!st.ok()) {
     return st;
@@ -555,34 +516,51 @@ Status OPT4001::startConversion(Mode mode) {
   if (!isOneShotMode(mode)) {
     return Status::Error(Err::INVALID_PARAM, "Mode must be a one-shot mode");
   }
-  if (_config.mode == Mode::CONTINUOUS) {
+  if (_pollJob != PollJob::NONE) {
+    return Status::Error(Err::BUSY, "Poll job already active");
+  }
+  if (_config.mode == Mode::CONTINUOUS && !_oneShotUnproven) {
     return Status::Error(Err::BUSY, "Continuous mode active");
   }
-  if (_conversionStarted &&
-      static_cast<uint32_t>(_nowMs() - _conversionStartMs) >= _readTimeoutMs()) {
-    _conversionStarted = false;
-    _pendingMode = Mode::POWER_DOWN;
-  }
-  if (_conversionStarted) {
-    return Status::Error(Err::BUSY, "Conversion already in progress");
-  }
-
-  Status st = _writeRegister16Tracked(cmd::REG_CONFIGURATION, _buildConfigurationRegister(mode));
+  (void)_expireWait(_nowMs());
+  Status st = _checkOneShotStart();
   if (!st.ok()) {
     return st;
   }
 
+  st = _writeRegister16Tracked(cmd::REG_CONFIGURATION, _buildConfigurationRegister(mode));
+  if (!st.ok()) {
+    return st;
+  }
+
+  _recordOneShot(mode, false);
+  return Status{Err::IN_PROGRESS, 0, "Conversion started"};
+}
+
+void OPT4001::_recordOneShot(Mode mode, bool unproven) {
   _readinessRetryArmed = false;
   _conversionStarted = true;
-  _conversionReady = false;
-  _conversionStartMs = _nowMs();
+  _clearReadinessEvidence();
+  _startWait();
   _pendingMode = mode;
-  return Status{Err::IN_PROGRESS, 0, "Conversion started"};
+  _oneShotUnproven = unproven;
+}
+
+Status OPT4001::_checkOneShotStart() {
+  if (_oneShotUnproven) {
+    const Status st = _probeReadiness();
+    if (!st.ok()) {
+      return st;
+    }
+  }
+  if (_pendingMode != Mode::POWER_DOWN) {
+    return Status::Error(Err::BUSY, "Conversion already in progress");
+  }
+  return Status::Ok();
 }
 
 Status OPT4001::poll(uint32_t nowMs, uint8_t maxInstructions) {
   _observeHostMs(nowMs);
-  nowMs = _nowMs();
   if (_pollJob == PollJob::NONE) {
     return _lastPollStatus;
   }
@@ -616,20 +594,20 @@ Status OPT4001::poll(uint32_t nowMs, uint8_t maxInstructions) {
           _pollStep = PollStep::WRITE_THRESHOLD_L;
         }
         if (_pollJob != PollJob::NONE && remaining > 0U) {
-          st = _pollConfigJob(nowMs, remaining);
+          st = _pollConfigJob(remaining);
         } else if (_pollJob != PollJob::NONE) {
           st = _pollInProgressStatus("Poll instruction budget exhausted");
         }
         break;
       case PollJob::READ_SAMPLE:
       case PollJob::READ_BURST:
-        st = _pollReadJob(nowMs, remaining);
+        st = _pollReadJob(remaining);
         break;
       case PollJob::CONFIGURE_MEASUREMENT:
-        st = _pollConfigJob(nowMs, remaining);
+        st = _pollConfigJob(remaining);
         break;
       case PollJob::RESET_AND_REAPPLY:
-        st = _pollResetAndReapplyJob(nowMs, remaining);
+        st = _pollResetAndReapplyJob(remaining);
         break;
       case PollJob::NONE:
         st = Status::Ok();
@@ -663,22 +641,20 @@ Status OPT4001::startReadBurst() {
 }
 
 Status OPT4001::_startReadJob(PollJob job) {
-  if (!_initialized) {
-    return Status::Error(Err::NOT_INITIALIZED, "Driver not initialized");
-  }
-  if (_driverState == DriverState::OFFLINE) {
-    return offlineStatus();
-  }
   if (_pollJob != PollJob::NONE) {
     return Status::Error(Err::BUSY, "Poll job already active");
   }
+  if (!_initialized) {
+    return _lastPollStatus = Status::Error(Err::NOT_INITIALIZED, "Driver not initialized");
+  }
   const bool burst = job == PollJob::READ_BURST;
   if (!_hwBurstEnabled) {
-    return Status::Error(Err::INVALID_CONFIG, burst ? "Poll burst requires I2C burst mode"
-                                                    : "Poll sample requires I2C burst mode");
+    return _lastPollStatus = Status::Error(Err::INVALID_CONFIG,
+        burst ? "Poll burst requires I2C burst mode" : "Poll sample requires I2C burst mode");
   }
-  if (_config.mode != Mode::CONTINUOUS && !_conversionStarted && !_conversionReady) {
-    return Status::Error(Err::MEASUREMENT_NOT_READY, "No conversion pending");
+  if (_resetUncertain ||
+      (_config.mode != Mode::CONTINUOUS && !_conversionStarted && !_conversionReady)) {
+    return _lastPollStatus = Status::Error(Err::MEASUREMENT_NOT_READY, "No conversion pending");
   }
 
   _pollReadDeadlineArmed = false;
@@ -703,23 +679,20 @@ Status OPT4001::startConfigureMeasurement(Range range,
                                           ConversionTime time,
                                           Mode mode,
                                           bool quickWake) {
-  if (!_initialized) {
-    return Status::Error(Err::NOT_INITIALIZED, "Driver not initialized");
-  }
-  if (_driverState == DriverState::OFFLINE) {
-    return offlineStatus();
-  }
   if (_pollJob != PollJob::NONE) {
     return Status::Error(Err::BUSY, "Poll job already active");
   }
+  if (!_initialized) {
+    return _lastPollStatus = Status::Error(Err::NOT_INITIALIZED, "Driver not initialized");
+  }
   if (!isValidRange(range)) {
-    return Status::Error(Err::INVALID_PARAM, "Invalid range");
+    return _lastPollStatus = Status::Error(Err::INVALID_PARAM, "Invalid range");
   }
   if (!isValidConversionTime(time)) {
-    return Status::Error(Err::INVALID_PARAM, "Invalid conversion time");
+    return _lastPollStatus = Status::Error(Err::INVALID_PARAM, "Invalid conversion time");
   }
   if (!isStableMode(mode)) {
-    return Status::Error(Err::INVALID_PARAM, "Mode must be POWER_DOWN or CONTINUOUS");
+    return _lastPollStatus = Status::Error(Err::INVALID_PARAM, "Mode must be POWER_DOWN or CONTINUOUS");
   }
 
   _pollTargetConfig = _config;
@@ -736,11 +709,11 @@ Status OPT4001::startConfigureMeasurement(Range range,
 }
 
 Status OPT4001::startResetAndReapply() {
-  if (!_initialized) {
-    return Status::Error(Err::NOT_INITIALIZED, "Driver not initialized");
-  }
   if (_pollJob != PollJob::NONE) {
     return Status::Error(Err::BUSY, "Poll job already active");
+  }
+  if (!_initialized) {
+    return _lastPollStatus = Status::Error(Err::NOT_INITIALIZED, "Driver not initialized");
   }
 
   _pollTargetConfig = _config;
@@ -802,18 +775,19 @@ Status OPT4001::readSample(Sample& out) {
     return Status::Error(Err::MEASUREMENT_NOT_READY, "Measurement not ready");
   }
 
-  Status st = _readSampleAt(cmd::REG_RESULT, out);
+  Sample sample;
+  Status st = _readSampleAt(cmd::REG_RESULT, sample);
   if (!st.ok() && st.code != Err::CRC_ERROR) {
     return st;
   }
 
-  if (_sampleCounterIsDuplicate(out)) {
+  if (_sampleCounterIsDuplicate(sample)) {
     _clearReadinessEvidence();
     return Status::Error(Err::MEASUREMENT_NOT_READY, "Measurement not ready");
   }
 
-  _markFreshSampleConsumed(out);
-
+  _markFreshSampleConsumed(sample);
+  out = sample;
   return st;
 }
 
@@ -845,61 +819,29 @@ Status OPT4001::readBurst(BurstFrame& out) {
     return Status::Error(Err::MEASUREMENT_NOT_READY, "Measurement not ready");
   }
 
+  Status status;
+  BurstFrame frame;
   if (_hwBurstEnabled) {
-    Status status = _readBurstBlockTracked(out);
-    if (!status.ok() && status.code != Err::CRC_ERROR) {
+    status = _readBurstBlockTracked(frame);
+  } else {
+    uint16_t regs[8];
+    status = _readGuardedRegisters(cmd::REG_RESULT, regs, 8);
+    if (!status.ok()) {
       return status;
     }
-
-    if (_sampleCounterIsDuplicate(out.newest)) {
-      _clearReadinessEvidence();
-      return Status::Error(Err::MEASUREMENT_NOT_READY, "Measurement not ready");
-    }
-
-    _lastBurst = out;
-    _lastBurstValid = true;
-    _markFreshSampleConsumed(out.newest);
+    status = _decodeBurstRegisters(regs, frame);
+  }
+  if (!status.ok() && status.code != Err::CRC_ERROR) {
     return status;
   }
-
-  Status status = Status::Ok();
-  Status slotStatus = _readSampleAt(cmd::REG_RESULT, out.newest);
-  if (!mergeSampleDecodeStatus(status, slotStatus)) {
-    return status;
-  }
-  slotStatus = _readSampleAt(cmd::REG_FIFO0_MSB, out.fifo0);
-  if (!mergeSampleDecodeStatus(status, slotStatus)) {
-    return status;
-  }
-  slotStatus = _readSampleAt(cmd::REG_FIFO1_MSB, out.fifo1);
-  if (!mergeSampleDecodeStatus(status, slotStatus)) {
-    return status;
-  }
-  slotStatus = _readSampleAt(cmd::REG_FIFO2_MSB, out.fifo2);
-  if (!mergeSampleDecodeStatus(status, slotStatus)) {
-    return status;
-  }
-
-  if (_sampleCounterIsDuplicate(out.newest)) {
+  if (_sampleCounterIsDuplicate(frame.newest)) {
     _clearReadinessEvidence();
     return Status::Error(Err::MEASUREMENT_NOT_READY, "Measurement not ready");
   }
-
-  uint16_t lsbCrcAfter = 0;
-  const Status guard = _readRegister16Tracked(cmd::REG_RESULT_LSB_CRC, lsbCrcAfter);
-  if (!guard.ok()) {
-    return guard;
-  }
-  const uint8_t counterAfter =
-      static_cast<uint8_t>((lsbCrcAfter & cmd::MASK_COUNTER) >> cmd::BIT_COUNTER);
-  if (_sampleCounterIsTrusted(out.newest) && counterAfter != out.newest.counter) {
-    _clearReadinessEvidence();
-    return Status::Error(Err::MEASUREMENT_NOT_READY, "Burst window shifted during read");
-  }
-
-  _lastBurst = out;
+  _lastBurst = frame;
   _lastBurstValid = true;
-  _markFreshSampleConsumed(out.newest);
+  _markFreshSampleConsumed(frame.newest);
+  out = frame;
   return status;
 }
 
@@ -935,7 +877,7 @@ uint32_t OPT4001::sampleAgeMs(uint32_t nowMs) const {
   if (!_lastSampleValid) {
     return 0;
   }
-  return nowMs - _lastSampleTimestampMs;
+  return elapsedSince(nowMs, _lastSampleTimestampMs);
 }
 
 Status OPT4001::readLux(float& lux) {
@@ -1002,7 +944,7 @@ Status OPT4001::readFreshBlocking(Sample& out, Mode mode, uint32_t timeoutMs) {
   if (_config.mode != Mode::CONTINUOUS) {
     const Status st = startConversion(mode);
     // BUSY can also mean the adapter refused to start a conversion.
-    const bool alreadyPending = st.is(Err::BUSY) && _conversionStarted;
+    const bool alreadyPending = st.is(Err::BUSY) && _conversionStarted && !_oneShotUnproven;
     if (!st.inProgress() && !alreadyPending) {
       return st;
     }
@@ -1014,7 +956,7 @@ Status OPT4001::readFreshBlocking(Sample& out, Mode mode, uint32_t timeoutMs) {
   while (remainingMs != 0U) {
     const uint32_t nowMs = _nowMs();
     // A single elapsed-from-start value can wrap past UINT32_MAX between polls.
-    const uint32_t deltaMs = nowMs - lastMs;
+    const uint32_t deltaMs = elapsedSince(nowMs, lastMs);
     if (deltaMs >= remainingMs) {
       break;
     }
@@ -1078,12 +1020,8 @@ Status OPT4001::tryReadLux(float& lux, bool& didRead) {
 // ============================================================================
 
 Status OPT4001::readFlags(Flags& out) {
-  if (!_initialized) {
-    return Status::Error(Err::NOT_INITIALIZED, "Driver not initialized");
-  }
-
   uint16_t raw = 0;
-  Status st = _readRegister16Tracked(cmd::REG_FLAGS, raw);
+  Status st = readFlagsRaw(raw);
   if (!st.ok()) {
     return st;
   }
@@ -1101,7 +1039,13 @@ Status OPT4001::readFlagsRaw(uint16_t& value) {
   if (!_initialized) {
     return Status::Error(Err::NOT_INITIALIZED, "Driver not initialized");
   }
-  return _readRegister16Tracked(cmd::REG_FLAGS, value);
+  uint16_t raw = 0;
+  const Status st = _readRegister16Tracked(cmd::REG_FLAGS, raw);
+  if (st.ok()) {
+    value = static_cast<uint16_t>(raw | _keptFlags);
+    _keptFlags = 0;
+  }
+  return st;
 }
 
 Status OPT4001::clearConversionReadyFlag() {
@@ -1366,9 +1310,6 @@ Status OPT4001::getThresholds(Threshold& low, Threshold& high) {
   high.exponent = static_cast<uint8_t>((highRaw & cmd::MASK_THRESHOLD_EXPONENT) >>
                                        cmd::BIT_THRESHOLD_EXPONENT);
   high.result = highRaw & cmd::MASK_THRESHOLD_RESULT;
-
-  _config.lowThreshold = low;
-  _config.highThreshold = high;
   return Status::Ok();
 }
 
@@ -1588,9 +1529,18 @@ Status OPT4001::writeConfiguration(uint16_t value) {
       !isValidFaultCount(faultCount)) {
     return Status::Error(Err::INVALID_PARAM, "Invalid configuration value");
   }
+  if (isOneShotMode(mode)) {
+    const Status access = _checkOneShotStart();
+    if (!access.ok()) {
+      return access;
+    }
+  }
 
   Status st = _writeRegister16Tracked(cmd::REG_CONFIGURATION, value);
   if (!st.ok()) {
+    if (writeMayHaveReachedDevice(st.code)) {
+      _markHardwareConfigDirty(st);
+    }
     return st;
   }
 
@@ -1600,31 +1550,23 @@ Status OPT4001::writeConfiguration(uint16_t value) {
   _config.interruptLatch = latch;
   _config.interruptPolarity = polarity;
   _config.faultCount = faultCount;
-  _readinessRetryArmed = false;
-
-  if (mode == Mode::CONTINUOUS) {
-    _config.mode = Mode::CONTINUOUS;
-    _conversionStarted = true;
-    _conversionReady = false;
-    _conversionStartMs = _nowMs();
-    _pendingMode = Mode::POWER_DOWN;
-    return Status::Ok();
-  }
-  if (mode == Mode::POWER_DOWN) {
+  if (isOneShotMode(mode)) {
     _config.mode = Mode::POWER_DOWN;
-    _conversionStarted = false;
-    _conversionReady = false;
-    _conversionStartMs = 0;
-    _pendingMode = Mode::POWER_DOWN;
-    return Status::Ok();
+    _recordOneShot(mode, false);
+    return Status{Err::IN_PROGRESS, 0, "Conversion started"};
   }
 
-  _config.mode = Mode::POWER_DOWN;
-  _conversionStarted = true;
-  _conversionReady = false;
-  _conversionStartMs = _nowMs();
-  _pendingMode = mode;
-  return Status{Err::IN_PROGRESS, 0, "Conversion started"};
+  _config.mode = mode;
+  _readinessRetryArmed = false;
+  _oneShotUnproven = false;
+  _clearReadinessEvidence();
+  _pendingMode = Mode::POWER_DOWN;
+  _conversionStarted = mode == Mode::CONTINUOUS;
+  _conversionStartMs = 0;
+  if (_conversionStarted) {
+    _startWait();
+  }
+  return Status::Ok();
 }
 
 Status OPT4001::readIntConfiguration(uint16_t& value) {
@@ -1665,6 +1607,9 @@ Status OPT4001::writeIntConfiguration(uint16_t value) {
 
   Status st = _writeRegister16Tracked(cmd::REG_INT_CONFIGURATION, value);
   if (!st.ok()) {
+    if (writeMayHaveReachedDevice(st.code)) {
+      _markHardwareConfigDirty(st);
+    }
     return st;
   }
 
@@ -1688,45 +1633,35 @@ Status OPT4001::readRegisters(uint8_t startReg, uint8_t* buf, size_t len) {
   if (!isValidPublicRegisterBlock(startReg, len)) {
     return Status::Error(Err::INVALID_PARAM, "Invalid register block");
   }
-  if (!_hwBurstEnabled) {
-    size_t offset = 0;
-    while (offset < len) {
-      const uint8_t reg = static_cast<uint8_t>(
-          static_cast<size_t>(startReg) + (offset / 2U));
+  // A block that fails half way must not change the caller's buffer. The
+  // longest valid block holds the registers 0x00 to 0x0C.
+  uint8_t block[(cmd::REG_FLAGS + 1U) * 2U] = {};
+  if (_hwBurstEnabled) {
+    const Status st = _i2cWriteReadTracked(&startReg, 1, block, len);
+    if (!st.ok()) {
+      return st;
+    }
+    // An odd last byte is not a whole register word.
+    for (size_t offset = 0; offset + 1U < len; offset += 2U) {
+      _observeRegister(static_cast<uint8_t>(startReg + (offset / 2U)),
+                       static_cast<uint16_t>((block[offset] << 8) | block[offset + 1U]));
+    }
+  } else {
+    for (size_t offset = 0; offset < len; offset += 2U) {
       uint16_t value = 0;
-      const Status st = _readRegister16Tracked(reg, value);
+      const Status st =
+          _readRegister16Tracked(static_cast<uint8_t>(startReg + (offset / 2U)), value);
       if (!st.ok()) {
         return st;
       }
-      buf[offset++] = static_cast<uint8_t>(value >> 8);
-      if (offset < len) {
-        buf[offset++] = static_cast<uint8_t>(value & 0xFFU);
-      }
-    }
-    return Status::Ok();
-  }
-
-  const Status st = _i2cWriteReadTracked(&startReg, 1, buf, len);
-  if (st.ok()) {
-    const size_t registerSpan = (len - 1U) / 2U;
-    const uint16_t endReg = static_cast<uint16_t>(startReg) +
-                            static_cast<uint16_t>(registerSpan);
-    if (startReg <= cmd::REG_FLAGS && endReg >= cmd::REG_FLAGS) {
-      const size_t offset = static_cast<size_t>(cmd::REG_FLAGS - startReg) * 2U;
-      // Ready is in the low byte: an odd-length read may not include it.
-      if (offset + 1U < len) {
-        _captureReadinessFromFlags(static_cast<uint16_t>(
-            (static_cast<uint16_t>(buf[offset]) << 8) | buf[offset + 1U]));
-      }
-    }
-    if (startReg <= cmd::REG_INT_CONFIGURATION && endReg >= cmd::REG_INT_CONFIGURATION) {
-      const size_t offset = static_cast<size_t>(cmd::REG_INT_CONFIGURATION - startReg) * 2U;
-      if (offset + 1U < len) {
-        _hwBurstEnabled = (buf[offset + 1U] & cmd::MASK_I2C_BURST) != 0U;
-      }
+      block[offset] = static_cast<uint8_t>(value >> 8);
+      block[offset + 1U] = static_cast<uint8_t>(value & 0xFFU);
     }
   }
-  return st;
+  for (size_t i = 0; i < len; ++i) {
+    buf[i] = block[i];
+  }
+  return Status::Ok();
 }
 
 Status OPT4001::readRegister16(uint8_t reg, uint16_t& value) {
@@ -1767,12 +1702,16 @@ Status OPT4001::_readRegister16Tracked(uint8_t reg, uint16_t& value) {
     return st;
   }
   value = static_cast<uint16_t>((rx[0] << 8) | rx[1]);
+  _observeRegister(reg, value);
+  return Status::Ok();
+}
+
+void OPT4001::_observeRegister(uint8_t reg, uint16_t value) {
   if (reg == cmd::REG_FLAGS) {
     _captureReadinessFromFlags(value);
   } else if (reg == cmd::REG_INT_CONFIGURATION) {
     _hwBurstEnabled = (value & cmd::MASK_I2C_BURST) != 0U;
   }
-  return Status::Ok();
 }
 
 Status OPT4001::_writeRegister16Tracked(uint8_t reg, uint16_t value) {
@@ -1785,7 +1724,21 @@ Status OPT4001::_writeRegister16Tracked(uint8_t reg, uint16_t value) {
     static_cast<uint8_t>(value & 0xFF)
   };
   const Status st = _i2cWriteTracked(tx, sizeof(tx));
-  if (reg == cmd::REG_INT_CONFIGURATION && writeMayHaveReachedDevice(st.code)) {
+  if (!writeMayHaveReachedDevice(st.code)) {
+    return st;
+  }
+  if (reg == cmd::REG_CONFIGURATION) {
+    const Mode mode = static_cast<Mode>((value & cmd::MASK_MODE) >> cmd::BIT_MODE);
+    if (_pendingMode != Mode::POWER_DOWN) {
+      // A raw write or a failed setter may have stopped the shot. Successful
+      // typed setters explicitly replace this state when they commit.
+      _oneShotUnproven = true;
+      _readinessRetryArmed = false;
+    } else if (!st.ok() && isOneShotMode(mode)) {
+      _recordOneShot(mode, true);
+    }
+  }
+  if (reg == cmd::REG_INT_CONFIGURATION) {
     // A failed write may have reached hardware: fall back to single registers.
     _hwBurstEnabled = st.ok() && (value & cmd::MASK_I2C_BURST) != 0U;
   }
@@ -1815,77 +1768,132 @@ Status OPT4001::_validateDeviceId(uint16_t raw) const {
   return Status::Ok();
 }
 
-Status OPT4001::_pollConversionReadyFlag(bool& ready) {
+Status OPT4001::_refreshReadinessEvidence(bool& ready) {
   ready = false;
-  Flags flags;
-  Status st = readFlags(flags);
-  if (!st.ok()) {
-    return st;
+  const Status access = _checkTrackedAccess();
+  if (!access.ok() || _resetUncertain) {
+    return access;
   }
-  ready = flags.conversionReady;
+  // Read the clock before the look: a measurement can end right after it, and
+  // the task can rest there beyond the limit.
+  const uint32_t nowMs = _nowMs();
+  if (!_conversionReady && _readinessProbeDue(nowMs)) {
+    const Status st = _probeReadiness();
+    if (!st.ok()) {
+      return st;
+    }
+  }
+  ready = _conversionReady;
+  if (!ready && (_waitExpired || _expireWait(nowMs))) {
+    _waitExpired = false;
+    return Status::Error(Err::TIMEOUT, "No measurement within the time limit");
+  }
   return Status::Ok();
 }
 
-Status OPT4001::_refreshReadinessEvidence(bool& ready) {
-  const Status access = _checkTrackedAccess();
-  if (!access.ok()) {
-    ready = false;
-    return access;
+void OPT4001::_startWait() {
+  _conversionStartMs = _nowMs();
+  _waitExpired = false;
+  _staleLooks = 0;
+  // Readiness needs proof from the sensor, so an early look does no harm. Only
+  // the FIFO gate relies on time alone. Without a clock hook the newest time can
+  // be older than the transfer, so that gate starts with the next given time.
+  _waitNeedsTime = _config.nowMs == nullptr && (!_timeBaseValid || _fifoGateApplies());
+}
+
+bool OPT4001::_expireWait(uint32_t nowMs) {
+  if (!_conversionStarted || _oneShotUnproven || !_timeKnown() ||
+      elapsedSince(nowMs, _conversionStartMs) < _readTimeoutMs()) {
+    return false;
   }
-  ready = _conversionReady;
-  if (ready) {
-    return Status::Ok();
+  if (_pendingMode != Mode::POWER_DOWN) {
+    // The end of the wait does not prove the end of the conversion.
+    _conversionStarted = false;
+    _pendingMode = Mode::POWER_DOWN;
+    return true;
   }
-  const uint32_t nowMs = _nowMs();
+  if (_staleLooks < STALE_LOOKS) {
+    return false;
+  }
+  _startWait();
+  return true;
+}
+
+bool OPT4001::_readinessProbeDue(uint32_t nowMs) const {
+  if (_oneShotUnproven) {
+    return true;
+  }
   if (!_readinessRetryElapsed(nowMs)) {
-    return Status::Ok();
+    return false;
   }
-  // A sampled pulse is only a hint. It can permit a harmless counter probe,
-  // but cannot establish freshness or bypass the FLAGS timing gate.
-  if (_lastFreshCounterValid &&
-      (_pollReadGateElapsed(nowMs) || _intFreshEvidenceAsserted())) {
-    uint16_t lsbCrc = 0;
-    const Status st = _readRegister16Tracked(cmd::REG_RESULT_LSB_CRC, lsbCrc);
+  if (_pollReadGateElapsed(nowMs)) {
+    return true;
+  }
+  // INT may prompt a mode check or a synchronous counter check. It cannot
+  // bypass the initial FLAGS gate or the continuous FIFO history gate.
+  return (_pendingMode != Mode::POWER_DOWN ||
+          (_lastFreshCounterValid && _pollJob == PollJob::NONE)) &&
+         _intFreshEvidenceAsserted();
+}
+
+Status OPT4001::_probeReadiness() {
+  uint16_t raw = 0;
+  if (_pendingMode != Mode::POWER_DOWN) {
+    // SBOS993A 8.4.1, Fig. 8-3. Only this trigger's mode identifies its
+    // completion. The counter and FLAGS may belong to an unread older result.
+    const Status st = _readRegister16Tracked(cmd::REG_CONFIGURATION, raw);
+    if (!st.ok()) {
+      return st;
+    }
+    const Mode mode = static_cast<Mode>((raw & cmd::MASK_MODE) >> cmd::BIT_MODE);
+    if (mode == Mode::POWER_DOWN) {
+      // An uncertain write could have done nothing or stopped the shot.
+      _conversionReady = !_oneShotUnproven;
+      _oneShotReady = _conversionReady;
+      _oneShotUnproven = false;
+      _conversionStarted = false;
+      _pendingMode = Mode::POWER_DOWN;
+      _readinessRetryArmed = false;
+      return Status::Ok();
+    }
+    _oneShotUnproven = false;
+    _pendingMode = mode;
+  } else if (_lastFreshCounterValid) {
+    const Status st = _readRegister16Tracked(cmd::REG_RESULT_LSB_CRC, raw);
     if (!st.ok()) {
       return st;
     }
     const uint8_t counter =
-        static_cast<uint8_t>((lsbCrc & cmd::MASK_COUNTER) >> cmd::BIT_COUNTER);
-    if (_sampleCounterIsFresh(counter)) {
-      _latchReadinessEvidence(true);
-      ready = true;
-      return Status::Ok();
+        static_cast<uint8_t>((raw & cmd::MASK_COUNTER) >> cmd::BIT_COUNTER);
+    _conversionReady = _sampleCounterIsFresh(counter);
+  } else {
+    const Status st = _readRegister16Tracked(cmd::REG_FLAGS, raw);
+    if (!st.ok()) {
+      return st;
     }
-    // FLAGS may still describe an earlier counter-based read. Falling back
-    // cannot distinguish that stale latch from a modulo-16 counter alias.
-    _armReadinessRetry(nowMs);
-    return Status::Ok();
+    // This read cleared the register. readFlags() still has to report them.
+    _keptFlags |= static_cast<uint16_t>(
+        raw & (cmd::MASK_OVERLOAD_FLAG | cmd::MASK_FLAG_H | cmd::MASK_FLAG_L));
   }
-  if (_lastFreshCounterValid || !_pollReadGateElapsed(nowMs)) {
-    return Status::Ok();
+  if (!_conversionReady) {
+    if (_staleLooks < STALE_LOOKS) {
+      ++_staleLooks;
+    }
+    _armReadinessRetry();
   }
-  const Status st = _pollConversionReadyFlag(ready);
-  if (st.ok() && !ready) {
-    _armReadinessRetry(nowMs);
-  }
-  return st;
+  return Status::Ok();
 }
 
-void OPT4001::_latchReadinessEvidence(bool counterAdvanced) {
-  _conversionReady = true;
-  // With a baseline, FLAGS may still describe the previous conversion.
-  // Keep the one-shot pending until the counter advances or we accept a frame.
-  if (_config.mode != Mode::CONTINUOUS && (counterAdvanced || !_lastFreshCounterValid)) {
-    _conversionStarted = false;
-    _pendingMode = Mode::POWER_DOWN;
-  }
+void OPT4001::_armReadinessRetry() {
+  _readinessRetryMs = _nowMs();
+  _readinessRetryArmed = true;
 }
 
 void OPT4001::_captureReadinessFromFlags(uint16_t raw) {
-  if ((raw & cmd::MASK_CONVERSION_READY_FLAG) == 0U) {
-    return;
+  if (_pendingMode == Mode::POWER_DOWN && !_resetUncertain &&
+      (raw & cmd::MASK_CONVERSION_READY_FLAG) != 0U) {
+    _conversionReady = true;
   }
-  _latchReadinessEvidence(false);
 }
 
 bool OPT4001::_intFreshEvidenceAsserted() const {
@@ -1919,15 +1927,12 @@ bool OPT4001::_sampleCounterIsTrusted(const Sample& sample) const {
 }
 
 bool OPT4001::_sampleCounterIsDuplicate(const Sample& sample) const {
-  return _sampleCounterIsTrusted(sample) && !_sampleCounterIsFresh(sample.counter);
-}
-
-void OPT4001::_markFreshSampleConsumed(const Sample& sample) {
-  _markFreshSampleConsumedAt(sample, _nowMs());
+  return !_oneShotReady && _sampleCounterIsTrusted(sample) && !_sampleCounterIsFresh(sample.counter);
 }
 
 void OPT4001::_clearReadinessEvidence() {
   _conversionReady = false;
+  _oneShotReady = false;
 }
 
 void OPT4001::decodeConfiguration(uint16_t raw, ConfigurationInfo& out) const {
@@ -2130,13 +2135,12 @@ Status OPT4001::luxToThreshold(float lux, Threshold& out) const {
     return Status::Error(Err::INVALID_PARAM, "Lux threshold must be finite and >= 0");
   }
 
-  const double scaledCodes =
-      static_cast<double>(lux) / static_cast<double>(getLuxLsb());
-  if (scaledCodes > static_cast<double>(THRESHOLD_ADC_CODES_MAX) +
-                        THRESHOLD_ADC_FLOAT_GUARD_CODES) {
+  if (lux > adcCodesToLux64(THRESHOLD_ADC_CODES_MAX, getLuxLsb())) {
     return Status::Error(Err::INVALID_PARAM, "Lux threshold exceeds register range");
   }
 
+  const double scaledCodes =
+      static_cast<double>(lux) / static_cast<double>(getLuxLsb());
   double bestError = std::numeric_limits<double>::infinity();
   for (uint8_t exponent = 0; exponent <= cmd::THRESHOLD_EXPONENT_MAX; ++exponent) {
     const uint8_t shift = static_cast<uint8_t>(THRESHOLD_SHIFT_BASE + exponent);
@@ -2216,9 +2220,6 @@ Status OPT4001::_i2cWriteRaw(const uint8_t* buf, size_t len) {
 }
 
 Status OPT4001::_checkTrackedAccess() const {
-  if (_initialized && _driverState == DriverState::OFFLINE && !_allowOfflineI2c) {
-    return offlineStatus();
-  }
   if (_pollJob != PollJob::NONE && !_pollExecuting) {
     return Status::Error(Err::BUSY, "Poll job already active");
   }
@@ -2246,6 +2247,11 @@ Status OPT4001::_i2cWriteTrackedAddr(uint8_t addr, const uint8_t* buf, size_t le
   const Status st = _i2cWriteRawAddr(addr, buf, len);
   if (addr == cmd::GENERAL_CALL_ADDRESS && writeMayHaveReachedDevice(st.code)) {
     _hwBurstEnabled = false;
+    if (!st.ok()) {
+      _clearRuntimeState();
+      _resetUncertain = true;
+      _markHardwareConfigDirty(st);
+    }
   }
   return _updateHealth(st);
 }
@@ -2278,17 +2284,40 @@ Status OPT4001::_readSampleAt(uint8_t msbReg, Sample& out) {
     return _decodeSampleRegisters(result, lsbCrc, out);
   }
 
-  uint16_t result = 0;
-  uint16_t lsbCrc = 0;
-  Status st = _readRegister16Tracked(msbReg, result);
+  uint16_t words[2];
+  const Status st = _readGuardedRegisters(msbReg, words, 2);
   if (!st.ok()) {
     return st;
   }
-  st = _readRegister16Tracked(static_cast<uint8_t>(msbReg + 1U), lsbCrc);
+  return _decodeSampleRegisters(words[0], words[1], out);
+}
+
+Status OPT4001::_readGuardedRegisters(uint8_t msbReg, uint16_t* words, uint8_t count) {
+  // Bracket the MSB and any history reads with the complete LSB/CRC word.
+  // Decode only after both observations agree.
+  const uint8_t guardReg = static_cast<uint8_t>(msbReg + 1U);
+  Status st = _readRegister16Tracked(guardReg, words[1]);
   if (!st.ok()) {
     return st;
   }
-  return _decodeSampleRegisters(result, lsbCrc, out);
+  for (uint8_t i = 0; i < count; ++i) {
+    if (i == 1) {
+      continue;
+    }
+    st = _readRegister16Tracked(static_cast<uint8_t>(msbReg + i), words[i]);
+    if (!st.ok()) {
+      return st;
+    }
+  }
+  uint16_t after = 0;
+  st = _readRegister16Tracked(guardReg, after);
+  if (!st.ok()) {
+    return st;
+  }
+  if (after != words[1]) {
+    return Status::Error(Err::MEASUREMENT_NOT_READY, "Result changed during read");
+  }
+  return Status::Ok();
 }
 
 Status OPT4001::_readBurstBlockTracked(BurstFrame& out) {
@@ -2313,6 +2342,10 @@ Status OPT4001::_readBurstBlockTracked(BurstFrame& out) {
     static_cast<uint16_t>((buffer[14] << 8) | buffer[15]),
   };
 
+  return _decodeBurstRegisters(regs, out);
+}
+
+Status OPT4001::_decodeBurstRegisters(const uint16_t* regs, BurstFrame& out) const {
   Status aggregate = Status::Ok();
   Status slotStatus = _decodeSampleRegisters(regs[0], regs[1], out.newest);
   (void)mergeSampleDecodeStatus(aggregate, slotStatus);
@@ -2383,18 +2416,11 @@ Status OPT4001::_recordFailure(const Status& st) {
   if (_totalFailures < UINT32_MAX) {
     _totalFailures++;
   }
-  _driverState = (_consecutiveFailures >= _config.offlineThreshold)
+  _driverState = (_config.offlineThreshold != 0 &&
+                  _consecutiveFailures >= _config.offlineThreshold)
                      ? DriverState::OFFLINE
                      : DriverState::DEGRADED;
   return st;
-}
-
-void OPT4001::_reassertOfflineLatch() {
-  _driverState = DriverState::OFFLINE;
-  const uint8_t threshold = _config.offlineThreshold == 0 ? 1 : _config.offlineThreshold;
-  if (_consecutiveFailures < threshold) {
-    _consecutiveFailures = threshold;
-  }
 }
 
 // ============================================================================
@@ -2405,7 +2431,8 @@ Status OPT4001::_writeThresholds(Threshold low, Threshold high) {
   const uint16_t lowRaw = _packThreshold(low);
   Status st = _writeRegister16Tracked(cmd::REG_THRESHOLD_L, lowRaw);
   if (!st.ok()) {
-    if (writeMayHaveReachedDevice(st.code) && lowRaw != _packThreshold(_config.lowThreshold)) {
+    if (writeMayHaveReachedDevice(st.code) &&
+        (!_initialized || lowRaw != _packThreshold(_config.lowThreshold))) {
       _markHardwareConfigDirty(st);
     }
     return st;
@@ -2440,79 +2467,55 @@ Status OPT4001::_applyConfig(const Threshold& low, const Threshold& high) {
     return st;
   }
 
-  _finishApplyConfig(_nowMs());
+  _finishApplyConfig();
   return Status::Ok();
 }
 
-Status OPT4001::_pollReadJob(uint32_t nowMs, uint8_t& remainingInstructions) {
-  if (!_pollReadDeadlineArmed) {
-    _pollReadStartMs = nowMs;
-    _pollReadDeadlineArmed = true;
-  }
-  if (static_cast<uint32_t>(nowMs - _pollReadStartMs) >= _readTimeoutMs()) {
-    if (_config.mode != Mode::CONTINUOUS) {
-      _conversionStarted = false;
-      _pendingMode = Mode::POWER_DOWN;
-    }
-    return _finishPollJob(Status::Error(Err::TIMEOUT, "Fresh read job timeout"));
-  }
+Status OPT4001::_pollReadJob(uint8_t& remainingInstructions) {
   while (true) {
-    if (_pollStep == PollStep::WAIT_READY) {
-      if (_conversionReady) {
-        // Cached readiness can describe only one conversion. FIFO_FULL burst
-        // jobs still need the full history interval before publishing four slots.
-        if (_pollJob == PollJob::READ_BURST && _config.mode == Mode::CONTINUOUS &&
-            _config.intConfig == IntConfig::FIFO_FULL && !_pollReadGateElapsed(nowMs)) {
-          return _pollInProgressStatus("Waiting for FIFO history gate");
-        }
-        _pollStep = PollStep::READ_BURST_BLOCK;
-        continue;
+    const uint32_t nowMs = _nowMs();
+    if (!_pollReadDeadlineArmed) {
+      _pollReadStartMs = nowMs;
+      _pollReadDeadlineArmed = true;
+    }
+    if (elapsedSince(nowMs, _pollReadStartMs) >= _readTimeoutMs()) {
+      if (_config.mode != Mode::CONTINUOUS && !_oneShotUnproven) {
+        _conversionStarted = false;
+        _pendingMode = Mode::POWER_DOWN;
       }
-      if (!_readinessRetryElapsed(nowMs)) {
-        return _pollInProgressStatus("Waiting for readiness retry");
-      }
-      // No INT shortcut here: _pollReadGateElapsed() carries the FIFO_FULL
-      // four-conversion burst gate, and a sampled level cannot prove the FIFO
-      // filled. Skipping the gate would publish stale FIFO slots.
-      if (!_pollReadGateElapsed(nowMs)) {
-        return _pollInProgressStatus("Waiting for conversion gate");
-      }
-      _pollStep = _lastFreshCounterValid ? PollStep::READ_COUNTER : PollStep::READ_FLAGS;
-      continue;
+      return _finishPollJob(Status::Error(Err::TIMEOUT, "Fresh read job timeout"));
+    }
+    if (remainingInstructions == 0U) {
+      return _pollInProgressStatus("Poll instruction budget exhausted");
     }
 
-    if (_pollStep == PollStep::READ_FLAGS || _pollStep == PollStep::READ_COUNTER) {
-      if (remainingInstructions == 0U) {
-        return _pollInProgressStatus("Poll instruction budget exhausted");
-      }
-      const bool counterRead = _pollStep == PollStep::READ_COUNTER;
-      uint16_t raw = 0;
-      Status st = _readRegister16Tracked(
-          counterRead ? cmd::REG_RESULT_LSB_CRC : cmd::REG_FLAGS, raw);
-      --remainingInstructions;
-      if (!st.ok()) {
-        return _finishPollJob(st);
-      }
-      if (counterRead) {
-        const uint8_t counter =
-            static_cast<uint8_t>((raw & cmd::MASK_COUNTER) >> cmd::BIT_COUNTER);
-        if (_sampleCounterIsFresh(counter)) {
-          _latchReadinessEvidence(true);
+    if (_pollStep == PollStep::WAIT_READY) {
+      if (!_conversionReady) {
+        if (!_readinessProbeDue(nowMs)) {
+          return _pollInProgressStatus("Waiting for readiness probe");
         }
+        const bool unproven = _oneShotUnproven;
+        const Status st = _probeReadiness();
+        --remainingInstructions;
+        if (!st.ok()) {
+          return _finishPollJob(st);
+        }
+        if (unproven && !_conversionStarted) {
+          return _finishPollJob(Status::Error(Err::MEASUREMENT_NOT_READY, "No confirmed conversion"));
+        }
+        if (!_conversionReady) {
+          return _pollInProgressStatus("Measurement not ready");
+        }
+      } else if (_pollJob == PollJob::READ_BURST && _fifoGateApplies() &&
+                 !_pollReadGateElapsed(nowMs)) {
+        // Cached readiness can describe only one conversion.
+        return _pollInProgressStatus("Waiting for FIFO history gate");
       }
-      if (_conversionReady) {
-        _pollStep = PollStep::READ_BURST_BLOCK;
-        continue;
-      }
-      _armReadinessRetry(nowMs);
-      _pollStep = PollStep::WAIT_READY;
-      return _pollInProgressStatus("Measurement not ready");
+      _pollStep = PollStep::READ_BURST_BLOCK;
+      continue;  // Check the deadline again before starting the block.
     }
 
     if (_pollStep == PollStep::READ_BURST_BLOCK) {
-      if (remainingInstructions == 0U) {
-        return _pollInProgressStatus("Poll instruction budget exhausted");
-      }
       BurstFrame burst;
       Status st = _readBurstBlockTracked(burst);
       --remainingInstructions;
@@ -2528,18 +2531,16 @@ Status OPT4001::_pollReadJob(uint32_t nowMs, uint8_t& remainingInstructions) {
         _lastBurst = burst;
         _lastBurstValid = true;
       }
-      _markFreshSampleConsumedAt(burst.newest, nowMs);
+      _markFreshSampleConsumed(burst.newest);
       return _finishPollJob(st);
     }
     return _finishPollJob(Status::Error(Err::INVALID_CONFIG, "Invalid poll read state"));
   }
 }
 
-Status OPT4001::_pollConfigJob(uint32_t nowMs, uint8_t& remainingInstructions) {
+Status OPT4001::_pollConfigJob(uint8_t& remainingInstructions) {
   const bool resetJob = (_pollJob == PollJob::RESET_AND_REAPPLY);
   const bool attachJob = (_pollJob == PollJob::ATTACH);
-  ScopedOfflineI2cAllowance allowOfflineI2c(
-      _allowOfflineI2c, resetJob || _allowOfflineI2c);
 
   while (remainingInstructions > 0U) {
     Status st = Status::Ok();
@@ -2549,7 +2550,8 @@ Status OPT4001::_pollConfigJob(uint32_t nowMs, uint8_t& remainingInstructions) {
                                    _packThreshold(_pollTargetConfig.lowThreshold));
       --remainingInstructions;
       if (!st.ok()) {
-        if (resetJob && _pollResetApplied) {
+        if ((resetJob && _pollResetApplied) ||
+            (attachJob && writeMayHaveReachedDevice(st.code))) {
           _markHardwareConfigDirty(st);
         }
         return _finishPollJob(st);
@@ -2602,7 +2604,7 @@ Status OPT4001::_pollConfigJob(uint32_t nowMs, uint8_t& remainingInstructions) {
       }
       ++_pollWritesApplied;
       _config = _pollTargetConfig;
-      _finishApplyConfig(nowMs);
+      _finishApplyConfig();
       if (attachJob) {
         _initialized = true;
         _driverState = DriverState::READY;
@@ -2617,12 +2619,10 @@ Status OPT4001::_pollConfigJob(uint32_t nowMs, uint8_t& remainingInstructions) {
   return _pollInProgressStatus("Poll instruction budget exhausted");
 }
 
-Status OPT4001::_pollResetAndReapplyJob(uint32_t nowMs,
-                                        uint8_t& remainingInstructions) {
+Status OPT4001::_pollResetAndReapplyJob(uint8_t& remainingInstructions) {
   while (remainingInstructions > 0U) {
     if (_pollStep == PollStep::WRITE_RESET) {
       const uint8_t payload[1] = {cmd::GENERAL_CALL_RESET};
-      ScopedOfflineI2cAllowance allowOfflineI2c(_allowOfflineI2c, true);
       Status st = _i2cWriteTrackedAddr(cmd::GENERAL_CALL_ADDRESS, payload, sizeof(payload));
       --remainingInstructions;
       if (!st.ok()) {
@@ -2635,7 +2635,7 @@ Status OPT4001::_pollResetAndReapplyJob(uint32_t nowMs,
     }
 
     const bool resetApplied = _pollResetApplied;
-    const Status st = _pollConfigJob(nowMs, remainingInstructions);
+    const Status st = _pollConfigJob(remainingInstructions);
     if (_pollJob == PollJob::NONE || !st.inProgress()) {
       if (!st.ok() && resetApplied) {
         _markHardwareConfigDirty(st);
@@ -2671,27 +2671,33 @@ Status OPT4001::_pollInProgressStatus(const char* message) const {
   return Status{Err::IN_PROGRESS, 0, message};
 }
 
-bool OPT4001::_pollReadGateElapsed(uint32_t nowMs) const {
-  if (_config.nowMs == nullptr && !_timeBaseValid) {
-    return true;
-  }
-  if (_config.mode == Mode::CONTINUOUS) {
-    return static_cast<uint32_t>(nowMs - _conversionStartMs) >= _pollContinuousGateMs();
-  }
-  if (_conversionStarted) {
-    return static_cast<uint32_t>(nowMs - _conversionStartMs) >=
-           getOneShotBudgetMs(_pendingMode);
-  }
-  return true;
+bool OPT4001::_timeKnown() const {
+  return _config.nowMs != nullptr || _timeBaseValid;
 }
 
-uint32_t OPT4001::_pollContinuousGateMs() const {
-  const uint32_t conversionMs = getConversionTimeMs();
-  if (_pollJob == PollJob::READ_BURST &&
-      _config.intConfig == IntConfig::FIFO_FULL) {
-    return conversionMs * cmd::SAMPLE_SLOT_COUNT;
+bool OPT4001::_fifoGateApplies() const {
+  return _config.mode == Mode::CONTINUOUS && _config.intConfig == IntConfig::FIFO_FULL;
+}
+
+bool OPT4001::_pollReadGateElapsed(uint32_t nowMs) const {
+  if (!_timeKnown()) {
+    return true;
   }
-  return conversionMs;
+  if (_pendingMode != Mode::POWER_DOWN) {
+    return elapsedSince(nowMs, _conversionStartMs) >= getOneShotBudgetMs(_pendingMode);
+  }
+  if (_config.mode != Mode::CONTINUOUS) {
+    return true;
+  }
+  if (_pollJob != PollJob::READ_BURST || !_fifoGateApplies()) {
+    return elapsedSince(nowMs, _conversionStartMs) >= getConversionTimeMs();
+  }
+  // Nothing but time shows that the history holds four new conversions. Whole
+  // clock steps cover them, plus one because the first step can be nearly over.
+  const uint32_t stepUs = _config.clockStepMs * 1000U;
+  const uint32_t steps =
+      (getConversionTimeUs() * cmd::SAMPLE_SLOT_COUNT + stepUs - 1U) / stepUs + 1U;
+  return elapsedSince(nowMs, _conversionStartMs) >= steps * _config.clockStepMs;
 }
 
 uint32_t OPT4001::_readTimeoutMs() const {
@@ -2702,24 +2708,17 @@ uint32_t OPT4001::_readTimeoutMs() const {
 
 bool OPT4001::_readinessRetryElapsed(uint32_t nowMs) const {
   const uint32_t intervalMs = getConversionTimeMs() / 16U;
-  return !_readinessRetryArmed ||
-         (_config.nowMs == nullptr && !_timeBaseValid) ||
-         static_cast<uint32_t>(nowMs - _readinessRetryMs) >=
-             (intervalMs == 0U ? 1U : intervalMs);
+  return !_readinessRetryArmed || !_timeKnown() ||
+         elapsedSince(nowMs, _readinessRetryMs) >= (intervalMs == 0U ? 1U : intervalMs);
 }
 
-void OPT4001::_armReadinessRetry(uint32_t nowMs) {
-  _readinessRetryMs = nowMs;
-  _readinessRetryArmed = true;
-}
-
-void OPT4001::_finishApplyConfig(uint32_t nowMs) {
+void OPT4001::_finishApplyConfig() {
   _clearHardwareConfigDirty();
   _clearMeasurementState();
 
   if (_config.mode == Mode::CONTINUOUS) {
     _conversionStarted = true;
-    _conversionStartMs = nowMs;
+    _startWait();
   }
 }
 
@@ -2736,6 +2735,7 @@ void OPT4001::_markHardwareConfigDirty(const Status& st) {
 
 void OPT4001::_clearHardwareConfigDirty() {
   _hardwareConfigDirty = false;
+  _resetUncertain = false;
   _hardwareConfigDirtyError = Status::Ok();
 }
 
@@ -2743,6 +2743,7 @@ void OPT4001::_clearRuntimeState() {
   _clearMeasurementState();
   _lastFreshCounterValid = false;
   _lastFreshCounter = 0;
+  _keptFlags = 0;
 }
 
 void OPT4001::_clearMeasurementState() {
@@ -2752,8 +2753,12 @@ void OPT4001::_clearMeasurementState() {
   _pollReadDeadlineArmed = false;
   _lastSampleValid = false;
   _conversionStarted = false;
-  _conversionReady = false;
+  _oneShotUnproven = false;
+  _clearReadinessEvidence();
   _conversionStartMs = 0;
+  _waitNeedsTime = false;
+  _waitExpired = false;
+  _staleLooks = 0;
   _lastSampleTimestampMs = 0;
   _lastSample = Sample{};
   _lastBurst = BurstFrame{};
@@ -2767,8 +2772,9 @@ void OPT4001::_cacheSampleAt(const Sample& sample, uint32_t nowMs) {
   _lastSampleTimestampMs = nowMs;
 }
 
-void OPT4001::_markFreshSampleConsumedAt(const Sample& sample, uint32_t nowMs) {
-  _cacheSampleAt(sample, nowMs);
+void OPT4001::_markFreshSampleConsumed(const Sample& sample) {
+  _cacheSampleAt(sample, _nowMs());
+  ++_freshSampleCount;
   if (_sampleCounterIsTrusted(sample)) {
     _lastFreshCounterValid = true;
     _lastFreshCounter = sample.counter;
@@ -2776,7 +2782,7 @@ void OPT4001::_markFreshSampleConsumedAt(const Sample& sample, uint32_t nowMs) {
   _clearReadinessEvidence();
   if (_config.mode == Mode::CONTINUOUS) {
     _conversionStarted = true;
-    _conversionStartMs = nowMs;
+    _startWait();
   } else {
     _conversionStarted = false;
     _pendingMode = Mode::POWER_DOWN;
@@ -2869,23 +2875,22 @@ uint32_t OPT4001::_nowMs() const {
 }
 
 void OPT4001::_observeHostMs(uint32_t nowMs) {
-  if (_config.nowMs != nullptr) {
-    return;
+  if (_config.nowMs != nullptr ||
+      (_timeBaseValid && nowMs != _hostMs && elapsedSince(nowMs, _hostMs) == 0U)) {
+    return;  // The newest time stays if a caller hands over an older one.
   }
-  _hostMs = nowMs;
   if (!_timeBaseValid) {
     _timeBaseValid = true;
-    // Synchronous calls may precede the first caller timestamp. Start their
-    // timing gates here rather than subtracting an unrelated zero epoch.
-    // Only the conversion gate is rebased: moving it forward delays readiness,
-    // which is the safe direction. The cached sample stamp is deliberately NOT
-    // rebased -- that would move it forward too, making an arbitrarily old
-    // sample report a near-zero sampleAgeMs(). The pre-epoch zero preserves the
-    // unknown stamp; its unsigned age is not a measured acquisition interval.
-    if (_conversionStarted) {
-      _conversionStartMs = nowMs;
-    }
     _readinessRetryArmed = false;
+  }
+  _hostMs = nowMs;
+  if (_waitNeedsTime) {
+    // Moving the start of a wait forward only delays readiness. The cached
+    // sample stamp is deliberately NOT moved: an arbitrarily old sample would
+    // then report a near-zero sampleAgeMs(). The zero from before the first
+    // time keeps the stamp unknown, its age is not a measured interval.
+    _conversionStartMs = nowMs;
+    _waitNeedsTime = false;
   }
 }
 

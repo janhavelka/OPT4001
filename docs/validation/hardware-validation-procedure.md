@@ -200,7 +200,7 @@ bus can tolerate a general-call reset before using either.
 | Power cycle/brownout | Record `config`, `intcfg` and `snapshot` before the fault, after it and after `recover`. An external reset alone does not set the dirty flag. |
 | Reset/reapply | Record `resetreapply` status and read back `config` and `intcfg`. |
 | Stuck bus | Record timeout and recovery behavior. |
-| Offline latch | Verify that fresh reads return `OFFLINE` without I2C. A raw `probe` and a failed `recover` leave the latch set. Successful recovery restores `READY`. |
+| Offline label | Verify that reads in `OFFLINE` still reach the bus and that the first good one restores `READY`. A raw `probe` leaves the state alone. |
 
 ## Framework Matrix
 

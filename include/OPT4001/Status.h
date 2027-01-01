@@ -25,7 +25,7 @@ enum class Err : uint8_t {
   I2C_NACK_DATA,         ///< I2C data phase was not acknowledged.
   I2C_TIMEOUT,           ///< I2C transaction timed out.
   I2C_BUS,               ///< I2C bus or arbitration error.
-  OFFLINE,               ///< Driver health is latched offline or the adapter refused access.
+  OFFLINE,               ///< The adapter refused access. The driver itself never returns it.
   NOT_BOUND,             ///< No validated transport/configuration is bound.
   CANCELLED              ///< Poll-chunked operation was cancelled by the caller.
 };
