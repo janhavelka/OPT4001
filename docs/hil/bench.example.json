@@ -1,0 +1,12 @@
+{
+ "format": "hil-bench", "format_version": 1,
+ "board": "a1b2c3", "label": "bench-01", "target": "esp32s3",
+ "baud": 115200, "dtr": false,
+ "part": "OPT4001DTSR in SOT-5X3", "part_proof": "register",
+ "probe": {"addr": "0x45"},
+ "supply_mv": 3300, "wiring": "SDA 8, SCL 9, INT 4, pull-ups 4k7, ADDR to VDD", "other_devices": [],
+ "allowed_classes": ["setting", "load", "bus"],
+ "off": ["int dir in"], "load": {"text": "INT goes only to GPIO 4", "max_on_s": 60},
+ "ranges": {"ulx": [250000000, 350000000]},
+ "operator": "initials"
+}

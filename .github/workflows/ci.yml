@@ -106,6 +106,9 @@ jobs:
       - name: Run native tests
         run: python -m platformio test -e native -e native_console
 
+      - name: Run the hardware test plan against the model of the chip
+        run: python tools/test_opt4001_hil.py
+
       - name: Compile framework-neutral core consumer
         run: python -m platformio run -e native_core_no_arduino
 
@@ -146,10 +149,10 @@ jobs:
       - name: Build clean package consumer
         run: python tools/check_clean_consumer_package.py
 
-      - name: Exercise tooling regressions without hardware
+      - name: Check the hardware test plan and its stored results
         run: |
-          python tools/hil_opt4001_runner.py --parser-self-test
-          python -m unittest discover -s tools -p 'test_*.py'
+          python tools/run_opt4001_hil.py --bench docs/hil/bench.example.json --dry-run --full
+          python tools/testkit/check_results.py
 
       - name: Check generated version header
         run: python scripts/generate_version.py check

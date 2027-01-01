@@ -85,7 +85,9 @@ examples/
   common/testkit/         - Copy of the shared console and bus, never edit it here
 test/test_driver/         - Native tests of the driver with a fake transport
 test/test_console/        - The shipped console with a model of the chip
-tools/                    - Repository contract checkers and the HIL runner
+test/hil/                 - That console as a program for the hardware test plan
+tools/                    - Contract checkers and run_opt4001_hil.py, the hardware
+                            test plan. test_opt4001_hil.py runs it on the model
 tools/testkit/            - Copy of the shared test runner, never edit it here
 docs/                     - Integration, reference, and validation material
 platformio.ini
@@ -299,7 +301,7 @@ Release steps:
 - Numeric helpers must validate exponent/mantissa/threshold ranges and must not perform undefined shifts.
 - Multi-register configuration paths must either avoid partial hardware/cache divergence or expose a dirty/resync-required state.
 - The console is a diagnostic/bring-up example for both frameworks, not a production bus manager.
-- Do not claim hardware, optical, interrupt, address-pin, or FIFO validation without captured evidence; native tests use a fake transport and prove source behaviour only.
+- Do not claim hardware, optical, interrupt, address-pin, or FIFO validation without captured evidence; native tests and the hardware test plan on the model of the chip prove source behaviour only.
 - Preserve dirty user changes. Never revert unrelated work unless the user explicitly asks.
 
 ## Commit and pull request attribution

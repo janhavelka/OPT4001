@@ -52,6 +52,7 @@
       ".vscode",
       ".idea",
       "docs/doxygen",
+      "docs/hil",
       "docs/reference/*.pdf",
       "hil_logs",
       "test",

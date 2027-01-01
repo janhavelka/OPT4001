@@ -402,17 +402,18 @@ repository wrapper. The repository pins pioarduino `55.03.311` and
 .\scripts\pio.cmd run -e native_core_no_arduino
 .\scripts\pio.cmd run -e esp32s3dev
 .\scripts\pio.cmd run -e esp32s2dev
-python -m unittest discover -s tools -p 'test_*.py'
-python tools/hil_opt4001_runner.py --parser-self-test
+python tools/test_opt4001_hil.py
 ```
 
 The [full checklist](docs/validation/release-checklist.md#local-checks)
 includes contract checks, version verification, packaging, a clean consumer
 and the native ESP-IDF builds. Native tests use a model of the chip.
+`tools/test_opt4001_hil.py` runs the plan for a board against that model and
+needs a C++17 compiler.
 
-`tools/hil_opt4001_runner.py` and the
-[hardware procedure](docs/validation/hardware-validation-procedure.md) still use
-the commands of the old consoles.
+`tools/run_opt4001_hil.py` runs the same plan on a board and needs `pyserial`.
+Read the [hardware procedure](docs/validation/hardware-validation-procedure.md)
+first: the run changes settings of the chip and puts them back.
 
 [Documentation index](docs/README.md) · [Contributing](CONTRIBUTING.md) ·
 [MIT license](LICENSE)

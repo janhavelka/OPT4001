@@ -17,7 +17,8 @@ to the [public API](../include/OPT4001/OPT4001.h).
 ## Validation
 
 - [Hardware validation procedure](validation/hardware-validation-procedure.md)
-  includes CLI sequences, fixture requirements and a session record.
+  covers the run of the hardware test runner, its bench file and the tests that
+  need a person, light or instruments.
 - [Release checklist](validation/release-checklist.md) covers local checks,
   packaging, CI and tag verification.
 

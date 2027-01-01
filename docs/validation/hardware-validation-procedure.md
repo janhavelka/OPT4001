@@ -35,139 +35,173 @@ Remove private details before sharing evidence.
 
 Run the [local checks](release-checklist.md#local-checks) from the repository
 root, including the native tests, build matrix and package checks. Record the
-commit and results. Preview both command plans without opening a serial port.
+commit and results.
 
-```bash
-python tools/hil_opt4001_runner.py --cli arduino --group all-safe --dry-run
-python tools/hil_opt4001_runner.py --cli idf --group all-safe --dry-run
+## Runs With The Hardware Test Runner
+
+`tools/run_opt4001_hil.py` sends every command of the diagnostic console to a
+board, compares the answers and all settings, puts the old settings back and ends
+with one verdict.
+
+### What to wire
+
+One OPT4001 at SDA GPIO 8 and SCL GPIO 9 with pull-ups, supply and ground. The run
+changes what INT does, so nothing may hang on INT that must not switch.
+
+- **Light.** Put the sensor in steady light between 100 and 250 lx. That is inside
+  of range 0 of both packages, so every range can show it. Use daylight without
+  clouds or a lamp on direct current. A lamp on the mains flickers, and the short
+  measurements see that. Nobody may cast a shadow during the run.
+- **INT.** To test the level of INT, connect it to GPIO 4 with a pull-up of 10 kOhm
+  and build the firmware with `OPT4001_INT_PIN=4`. Then write `INT 4` into the
+  wiring text of the bench file. Without it these tests are in the list of what was
+  not tested. PicoStar has no INT pin.
+- **PicoStar.** Build the firmware with `OPT4001_PICOSTAR=1`. For another address of
+  the SOT-5X3 than `0x45` build it with `OPT4001_I2C_ADDRESS`. The
+  [examples](../../examples/README.md) say how.
+
+### The bench file
+
+Copy `docs/hil/bench.example.json` to a place outside of the repository, one file for
+each chip, and change:
+
+| Field | What to write |
+| --- | --- |
+| `board` | The six digits that `version` shows as `board` |
+| `label` | Your name for the board, as it is written on it |
+| `target` | `esp32s3` or `esp32s2` |
+| `dtr` | `true` for the ESP32-S2 with Arduino (USB CDC with TinyUSB), else `false` |
+| `part` | Type and package as you read them on the chip or its order. With the word `PicoStar` the run expects a PicoStar, else a SOT-5X3. `part_proof` stays `register`: the chip proves that it is an OPT4001, but not which package it has |
+| `probe` | The address that the ADDR pin selects |
+| `supply_mv`, `wiring` | What you measured and connected |
+| `other_devices` | Every other device on the bus as `{"addr": "0x44", "name": "second OPT4001", "general_call_ok": true}` |
+| `allowed_classes` | Leave `bus` out if a device must not see a general call reset, and `load` if INT is connected to something that must not switch |
+| `load` | What is connected to INT, and for how many seconds it may be on |
+| `ranges` | `ulx`: the lowest and the highest light in microlux, see below |
+| `operator` | Your initials |
+
+For `ulx` read a lux meter beside the sensor, at the same distance and angle, and add to
+both sides:
+
+- the error of the meter and what the light changes during the run,
+- 5 % for the linearity of the chip below 459 lx (328 lx for the PicoStar), 2 % above,
+- 4 % for another kind of lamp, 0.4 % between two ranges,
+- 0.015 % for each degree away from 25 °C.
+
+The data sheet gives the last three as typical values (TI SBOS993A §7.5). A cover glass
+or a window takes light away, so put it over the meter too. With a meter of 5 % the
+limits are about 15 % around the reading. Without `ranges` the run only checks that
+light, code and check sum belong together.
+
+### The run
+
+Flash the console from a clean checkout, press reset, close every terminal and run
+from this same checkout (`pyserial` is needed for a port):
+
+```text
+python tools/run_opt4001_hil.py --bench <BENCH_FILE> --dry-run --full
+python tools/run_opt4001_hil.py --bench <BENCH_FILE> --port <PORT> --framework arduino --full
+python tools/run_opt4001_hil.py --bench <BENCH_FILE> --port <PORT> --framework arduino --full --plan cover
 ```
 
-For live tests, select the correct firmware and wiring first. The runner's
-`--package` and `--address` options only label the log. Use `--strict-expected`
-to flag missing tokens for commands with expected patterns. A `Usage:`
-diagnostic fails the command in both modes. Check the Markdown or JSON log for
-complete responses, including the final stress summaries. Set `--idle-timeout`
-longer than quiet gaps in output and allow enough time for each command with
-`--command-timeout` and `--stress-timeout`.
+The first line opens nothing and lists every command. The second one needs nobody and
+takes some minutes. In the third one a person covers the sensor when the runner asks,
+and the runner compares the light before, under the cover and after it.
+`--framework esp-idf` is for the ESP-IDF example. Without `--full` or an `--allow` option
+the runner only reads. `--soak-cycles <N>` or `--soak-seconds <S>` makes the soak case at
+the end longer, up to 7 days. `--help` lists all options.
 
-## CLI Command Notes
+| Verdict | Exit code | Meaning |
+| --- | --- | --- |
+| PASS | 0 | Everything that the options allow ran and was good, and the settings are as before |
+| FAIL | 1 | Board, chip or library did something wrong, for example a restart or a late answer |
+| BLOCKED | 2 | Nothing was tested, for example wrong firmware or a wrong bench file |
+| INCONCLUSIVE | 3 | Nobody can tell, for example after Ctrl+C or a lost port |
 
-Both consoles accept the commands below unless a framework is named. Use
-`help` to check the flashed firmware. Issue one command at a time and wait
-for each session to finish before changing settings. Bare `watch` reports
-state. Use `stop` to cancel an active session.
+`result.json` in `hil_logs/<run_id>/` has every step and in `not_tested` what this
+run says nothing about. Only the `result.json` of the newest full run for each target and
+framework is stored, as `docs/hil/<run_id>.json`. If a run was killed,
+`--restore-from <FOLDER>` puts the settings back.
+
+CI runs the same plan against the console with a model of the chip, and again with one
+fault each that must not pass: `python tools/test_opt4001_hil.py`. This is no hardware
+evidence.
+
+**Not yet proven on a real part.** The sensor clears the mode field of register 10
+when a one-shot ends (TI SBOS993A §8.4.1, Figure 8-3). Every one-shot of the driver
+depends on it, and so far only the data sheet says so. The case `mode_field` reads
+register 10 before a one-shot, during it and after it. If this case fails, stop and keep
+the result: then no reading by one-shot can be trusted.
+
+The sections below are for what the runner cannot see. Use the console by hand for them,
+see the [examples](../../examples/README.md). Issue one command at a time. `help` shows all
+of them.
 
 ## Address And Package Matrix
 
-Both examples start with SOT-5X3 at `0x45`. On an isolated fixture, use
-`discover` to check device IDs at the supported addresses. A response at
-`0x45` cannot establish package type. Select the profile that matches the
-physical part before recording lux.
+The ID register of both packages is the same, so a response at `0x45` cannot establish
+the package type. Build the firmware for the physical part before recording lux.
 
-- For PicoStar/YMN, leave Arduino's `board::INT_PIN` disabled. From the
-  default address select `pkg pico`. Expect fixed address `0x45` with no
-  ADDR or INT pin. Check that selecting another address is rejected.
-- For SOT-5X3/DTS, start from the default package and select the wired address
-  with `addr 0x44`, `addr 0x45` or `addr 0x46`. Record the ADDR strap for
-  each setup. Test ADDR=SCL only on a fixture wired for it. Keep the trace
-  separate because the datasheet lists the same address as ADDR=VDD.
+- For PicoStar/YMN expect the fixed address `0x45` with no ADDR or INT pin. `addr 0x44`
+  and `init` must end with an error.
+- For SOT-5X3/DTS make one run for each ADDR strap: GND, VDD and SDA. Record the strap
+  for each setup. Test ADDR=SCL only on a fixture wired for it. Keep the trace separate
+  because the datasheet lists the same address as ADDR=VDD.
 
-Both CLIs apply a profile change immediately and attempt to restore the
-previous profile on failure. Check the status, `pkg`, `addr`, `probe` and
-`id`. Arduino `init` restores the compiled defaults, so omit it after a
-profile change.
-
-## Smoke test
-
-Run on a fixture where bus scanning and configuration changes are allowed.
-
-```text
-version
-scan
-probe
-id
-cfg
-state
-read
-lux
-selftest
-```
-
-`scan` detects ACKs. Verify that `probe` succeeds and `id` reports the
-expected fixed pattern. Record any `CRC_ERROR` and inspect the frame before
-using a reading. The ESP-IDF smoke group uses `drv` for the health report.
-
-**Smoke tests can consume evidence.** Initial readiness checks and both
-self-tests can read clear-on-read FLAGS. Both self-tests call `recover()`.
-Arduino also changes thresholds and INT settings during the test and attempts
-to restore them. Its INT presets require SOT-5X3, so on PicoStar run the
-individual smoke commands without Arduino `selftest` and record that omission.
+`addr` and `package` select, `init` then starts the driver with the default settings.
 
 ## Conversion-Time Sweep
 
-Both CLIs accept conversion-time indices. Set `mode power`, then run
-`ctime 0` followed by `read`. Verify with `tryread` that the same valid
-counter is not returned as fresh. Repeat for indices 1 through 11. Record
-the index, measured latency, counter and CRC for each. The corresponding nominal
-times in milliseconds are 0.6, 1, 1.8, 3.4, 6.5, 12.7, 25, 50, 100, 200,
-400 and 800. The runner's `--group ctime` alternates settings and reads.
+The runner reads with all twelve conversion times and looks at the value, the check sum
+and the number of bits. It does not measure the time. Set `mode power`, then run `ctime 0`
+followed by `read` with an analyzer on the bus. Repeat for 1 through 11. Record the index,
+the time from the start write to the cleared mode field, counter and CRC for each. The
+nominal times in milliseconds are 0.6, 1, 1.8, 3.4, 6.5, 12.7, 25, 50, 100, 200, 400
+and 800.
 
 ## Freshness And Counter Behavior
 
-Start a continuous 100 ms run with `measure auto 8 cont 1`, then run
-`watch 32 250`. Let it finish. Record counter movement modulo 16. The host
-can skip conversions at this cadence. Check the last sample with `sample`
-and `sampleage`. Compare two immediate `tryread` calls against the bus trace.
-An unchanged, valid counter must not be delivered twice as fresh. A polled
+Start a continuous 100 ms run with `measure 12 8 cont on`, then run `read 32`. The
+counters must go on by one, modulo 16. Then run `try sample` twice and compare them with
+the bus trace. An unchanged, valid counter must not be delivered twice as fresh. A polled
 INT level can prompt a counter check but cannot prove freshness.
 
-To test power-down retention, return to `mode power` so each read triggers
-one conversion. Issue `read 2`. Confirm in the trace that both reads checked
-CONFIGURATION until its mode bits 5:4 were zero, left FLAGS alone and returned
-different counters. That the sensor clears these bits after a one-shot is not
-yet proven on a real part, and every one-shot of the driver depends on it. So
-also read register 0x0A before and after a one-shot. Send `powerdown` and exclude
-an intervening conversion or trigger in the trace.
-Use `flags` once to capture the ready bit, then `tryread` immediately and
-again after 100 ms. Record whether ready survived the configuration write.
-Neither call should publish the old result. A new `read` should deliver a
-changed counter. Preserve the trace because another FLAGS read clears the
-evidence.
+To test power-down retention, return to `mode power` so each read triggers one
+conversion. Issue `read 2`. Confirm in the trace that both reads checked
+CONFIGURATION until its mode bits 5:4 were zero and returned different counters. Send
+`powerdown` and exclude an intervening conversion or trigger in the trace. Use `flags` once
+to capture the ready bit, then `try sample` immediately and again after 100 ms. Record
+whether ready survived the configuration write. Neither call should publish the old
+result. A new `read` should deliver a changed counter. Preserve the trace because another
+FLAGS read clears the evidence.
 
 ## FIFO / Burst
 
-Run `measure auto 8 cont 1` and `burst 1`. Allow at least four completed
-conversions before issuing `readburst`. Bare `burst` displays the configured
-transfer mode. Record the counters and CRC state for `RESULT`, `FIFO0`,
-`FIFO1` and `FIFO2` in the same frame and check the aggregate status. Expect
-the counters to step back by one modulo 16 from newest to oldest.
-
-To inspect individual slots, issue `slot 0` through `slot 3`. These can span
-different conversions. Arduino waits for readiness before each slot command.
-ESP-IDF reads directly, so `slot 0` may report `MEASUREMENT_NOT_READY`
-immediately after a burst. Require a captured pulse or other independent
-hardware evidence for FIFO-full timing.
+The runner compares the counters of four stored samples with and without burst
+transfers. For the timing run `measure 12 8 cont on` and `i2c-burst on`. Allow at least four
+completed conversions before issuing `burst`. Expect the counters to step back by one
+modulo 16 from newest to oldest. `slot 0` through `slot 3` read one sample each and can
+span different conversions, and `slot 0` may report `MEASUREMENT_NOT_READY` immediately
+after a burst. Require a captured pulse or other independent hardware evidence for
+FIFO-full timing.
 
 ## INT / Threshold Validation
 
-Use SOT-5X3 with a pull-up and a logic analyzer or timestamped GPIO capture.
-PicoStar has no INT pin. For `intpin`, enable the connected GPIO in
-`examples/common/BoardConfig.h` for Arduino or the `INT_PIN` constant in
-`examples/esp_idf/basic/main/main.cpp` for ESP-IDF before building.
+Use SOT-5X3 with a pull-up and a logic analyzer or timestamped GPIO capture. PicoStar has
+no INT pin. With a wire at INT the runner compares the level at rest and with an alert, in
+both polarities. Pulses and a light that crosses the limits need this:
 
-1. Run `measure auto 8 cont 1`, `int latch 1` and `int faults 1`. Select
-   active-low polarity with Arduino `int pol low` or ESP-IDF `int pol 0`.
-2. Run `int th 1 1000`. Vary the illumination through both thresholds.
-   Capture the INT line and `intpin` before issuing `flags`. Record the
-   latched and cleared states. Repeat for other fault counts and polarity.
-3. Issue `int ready` and capture several conversion pulses. Then issue
-   `int fifo` and check for a pulse every four conversions. A single
-   `intpin` sample cannot establish pulse timing.
-4. On a fixture that supports external triggering, enter `powerdown` and
-   configure the sensor pin as input with Arduino `int dir in` or ESP-IDF
-   `int dir 0`. Run `read` to establish a counter baseline, then apply a
-   controlled trigger. Capture the trigger and the changed result with
-   `tryread` after the conversion.
+1. Run `measure 12 8 cont on`, `int latch on confirm`, `int faults 1 confirm` and
+   `int pol low confirm`.
+2. Run `int on limits 1 1000 confirm`. Vary the illumination through both thresholds.
+   Capture the INT line and `int` before issuing `flags`. Record the latched and cleared
+   states. Repeat for other fault counts and polarity.
+3. Issue `int on sample confirm` and capture several conversion pulses. Then issue
+   `int on fifo confirm` and check for a pulse every four conversions. A single `int`
+   cannot establish pulse timing.
+4. On a fixture that supports external triggering, run `powerdown` and `int dir in`. Run
+   `read` to establish a counter baseline, then apply a controlled trigger. Capture the
+   trigger and the changed result with `try sample` after the conversion.
 
 ## Optical Validation
 
@@ -190,19 +224,17 @@ separate calibration policy is documented.
 
 ## Fault And Recovery
 
-Run fault tests only on a fixture designed for them. The runner's
-`--include-fault` option issues `resetreapply` and requires
-`--confirm-faults I_ACCEPT_BUS_RESET_RISK`. Confirm that every device on the
-bus can tolerate a general-call reset before using either.
+Run fault tests only on a fixture designed for them. Confirm that every device on the
+bus can tolerate a general-call reset before you use `busreset`.
 
 | Fault | Required evidence |
 | --- | --- |
-| Address NACK | Confirm the phase on the trace. Record `probe` and `read` status and detail. Adapters may report a generic `I2C_ERROR`. |
-| Unplug/replug | Use repeated tracked reads and `drv` to record failures up to `OFFLINE`. Record latencies and manual recovery. |
-| Power cycle/brownout | Record `config`, `intcfg` and `snapshot` before the fault, after it and after `recover`. An external reset alone does not set the dirty flag. |
-| Reset/reapply | Record `resetreapply` status and read back `config` and `intcfg`. |
-| Stuck bus | Record timeout and recovery behavior. |
-| Offline label | Verify that reads in `OFFLINE` still reach the bus and that the first good one restores `READY`. A raw `probe` leaves the state alone. |
+| Address NACK | Confirm the phase on the trace. Record code and detail of `probe` and `read`. A transfer reports a generic `I2C_ERROR`, only `probe <addr>` can tell `I2C_NACK_ADDR`. |
+| Unplug/replug | Use repeated `read` commands and `health` to record failures up to `OFFLINE`. Record latencies and manual recovery with `recover`. |
+| Power cycle/brownout | Use other settings than after power on, for example `range 3`. Record `config` and `settings` before the fault, after it and after `recover`. The driver sees the loss only when it reads a register that holds a setting. |
+| Reset/reapply | Record the answer of `busreset apply confirm` and read back with `config`. |
+| Stuck bus | Record the timeout and what `busrecover confirm` does. |
+| Offline label | Verify that reads in `OFFLINE` still reach the bus and that the first good one restores `READY`. `probe` leaves the state alone. |
 
 ## Framework Matrix
 

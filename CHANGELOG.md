@@ -29,10 +29,10 @@ do not represent published releases.
 - Health counters, stable status and state names, settings snapshots and
   diagnostics for uncertain hardware configuration.
 - A diagnostic console for ESP32-S2 and ESP32-S3, the same on Arduino and ESP-IDF,
-  a serial hardware validation runner and a [board procedure](docs/validation/hardware-validation-procedure.md).
-- Tests of the driver with a fake transport and of the shipped console with a model
-  of the chip, strict C++ compilation, package consumer checks and CI builds for
-  both targets and frameworks.
+  a hardware test runner and a [board procedure](docs/validation/hardware-validation-procedure.md).
+- Tests of the driver with a fake transport, of the shipped console with a model of
+  the chip and of the hardware test plan on that model, strict C++ compilation,
+  package consumer checks and CI builds for both targets and frameworks.
 - `examples/README.md` and a list of all console commands in the README.
 - New console commands: `status`, `result`, `cancel`, `help <group>`, `help <command>`,
   `latest`, `value`, `probe <addr>`, `last burst`, `package use`, `alert`,
@@ -77,6 +77,11 @@ do not represent published releases.
   command blocks the input. The driver codes `BUSY` and `CANCELLED` are shown as
   `DRIVER_BUSY` and `DRIVER_CANCELLED`, because the short words belong to the
   command that runs.
+- The hardware test runner is new: `tools/run_opt4001_hil.py`, a table of cases on
+  the shared runner in `tools/testkit/`. It sends every command of the console on
+  both frameworks, compares all settings after each change, puts them back and gives
+  one verdict with an exit code. The light comes from a bench file. CI runs it
+  against the console with a model of the chip, good and with faults.
 - These console words do something else than before:
 
   | Command | Before | Now |
@@ -197,6 +202,7 @@ do not represent published releases.
 - The own I2C and console helpers of the examples (`I2cTransport.h`, `I2cScanner.h`,
   `HealthView.h`, `CliStyle.h`, `Log.h` and others, and `Opt4001IdfI2cTransport`).
   `examples/common/Opt4001Bus.h` replaces the transport for both frameworks.
+- The old runner `tools/hil_opt4001_runner.py` with its groups.
 - Completed implementation prompts, superseded audit reports and obsolete
   validation records. The maintained [documentation index](docs/README.md)
   links the current contracts, reference notes and verification procedures.

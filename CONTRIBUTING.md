@@ -17,7 +17,9 @@ message. Discuss breaking API changes and new dependencies first.
   [test/test_driver](test/test_driver/test_basic.cpp).
 - The console test compares a whole session with `test/test_console/session.txt` and
   the command list with `README.md`. After a wanted change run
-  `pio test -e native_console -a --write` and review the difference.
+  `pio test -e native_console -a --write` and review the difference. A new command
+  also needs its row and a case in [tools/run_opt4001_hil.py](tools/run_opt4001_hil.py),
+  else `tools/test_opt4001_hil.py` fails.
 - Never edit `examples/common/testkit/`, `test/testkit/` and `tools/testkit/`, they
   are copies.
 - Update the Doxygen contract and relevant guides. Record user-visible changes
@@ -27,8 +29,8 @@ message. Discuss breaking API changes and new dependencies first.
 ## Before opening a pull request
 
 Run the [local checks](docs/validation/release-checklist.md#local-checks),
-including Python test discovery, the native tests, the strict C++ build and
-the packaged consumer. Check the Arduino and [native ESP-IDF targets](docs/integration/esp-idf.md#builds)
+including the native tests, the hardware test plan on the model of the chip, the
+strict C++ build and the packaged consumer. Check the Arduino and [native ESP-IDF targets](docs/integration/esp-idf.md#builds)
 for affected examples. On Windows use `.\scripts\pio.cmd` to select the
 VS Code-managed PlatformIO installation.
 

@@ -30,8 +30,9 @@ python tools/check_cli_contract.py
 python tools/check_driver_tables.py
 python tools/check_ci_action_pins.py
 python tools/testkit/check_copy.py
-python tools/hil_opt4001_runner.py --parser-self-test
-python -m unittest discover -s tools -p 'test_*.py'
+python tools/test_opt4001_hil.py
+python tools/run_opt4001_hil.py --bench docs/hil/bench.example.json --dry-run --full
+python tools/testkit/check_results.py
 python tools/check_idf_example_contract.py
 python tools/check_version_header_contract.py
 python tools/check_clean_consumer_package.py
@@ -63,7 +64,8 @@ job. Fix failures at their cause, push the corrections and verify the new SHA.
 - Framework-neutral native core consumer compiles and links without Arduino or
   Wire include paths.
 - Guard scripts pass.
-- HIL parser self-test and Python regressions pass.
+- The hardware test plan passes on the model of the chip, and each fault in it is
+  found.
 - PlatformIO ESP32-S3 build passes.
 - PlatformIO ESP32-S2 build passes.
 - Clean package consumer check passes.
@@ -81,7 +83,7 @@ job. Fix failures at their cause, push the corrections and verify the new SHA.
 
 If the release changes measurement, freshness, INT, FIFO, or recovery behaviour,
 run the [board procedure](hardware-validation-procedure.md) and attach the
-reviewed transcript to the release. Keep private details and restricted
+reviewed `result.json` to the release. Keep private details and restricted
 material out of published evidence.
 
 ## Tag
