@@ -38,6 +38,7 @@ INPUT                  = README.md \
                          CONTRIBUTING.md \
                          include/OPT4001 \
                          docs/README.md \
+                         examples/README.md \
                          docs/integration/esp-idf.md \
                          docs/integration/driver-contracts.md \
                          docs/validation/hardware-validation-procedure.md \

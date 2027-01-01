@@ -5,8 +5,10 @@ from __future__ import annotations
 
 import json
 import re
+import runpy
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 
@@ -103,6 +105,15 @@ def main() -> int:
     if generator_check.returncode != 0:
         output = (generator_check.stdout + generator_check.stderr).strip()
         return fail(f"scripts/generate_version.py check failed: {output}")
+
+    # The hardware test runner compares all 40 digits of the firmware with its checkout.
+    git_info = runpy.run_path(str(GENERATOR), run_name="generate_version")["_get_git_info"]
+    head = run(["git", "rev-parse", "HEAD"]).stdout.strip()
+    if git_info(ROOT)[0] != head:
+        return fail(f"the build stores the commit {git_info(ROOT)[0]!r}, not {head!r}")
+    with tempfile.TemporaryDirectory() as folder:
+        if git_info(Path(folder)) != ("unknown", "unknown"):
+            return fail(f"the build stores {git_info(Path(folder))} where Git fails")
 
     print("Version header contract PASSED")
     if generator_check.stdout.strip():

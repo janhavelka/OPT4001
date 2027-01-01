@@ -11,12 +11,15 @@
 *.map
 OPT4001-*.tar.gz
 package.tgz
-build/
+docs/doxygen/
+
+# ESP-IDF build output. sdkconfig.defaults* is tracked.
+build*/
 managed_components/
+dependencies.lock
 sdkconfig
 sdkconfig.old
-dependencies.lock
-docs/doxygen/
+sdkconfig.esp32*
 
 # Python (for scripts/)
 __pycache__/

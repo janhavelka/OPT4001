@@ -85,7 +85,7 @@ jobs:
       - name: Check the copied shared parts
         run: python tools/testkit/check_copy.py
 
-      - name: Enforce cross-framework CLI contract
+      - name: Enforce example CLI contract
         run: python tools/check_cli_contract.py
 
       - name: Check driver tables
@@ -104,7 +104,7 @@ jobs:
         run: python scripts/generate_version.py check
 
       - name: Run native tests
-        run: python -m platformio test -e native
+        run: python -m platformio test -e native -e native_console
 
       - name: Compile framework-neutral core consumer
         run: python -m platformio run -e native_core_no_arduino
@@ -171,6 +171,9 @@ jobs:
         target:
           - esp32s3
           - esp32s2
+        idf:
+          - v5.5.5
+          - v6.1
 
     steps:
       - name: Checkout repository
@@ -178,10 +181,10 @@ jobs:
         with:
           submodules: recursive
 
-      - name: Build pure ESP-IDF ${{ matrix.target }}
+      - name: Build pure ESP-IDF ${{ matrix.idf }} for ${{ matrix.target }}
         uses: espressif/esp-idf-ci-action@9d38657f3d789ca759b2b37aaf5ceffbc42c4f0d # v1
         with:
-          esp_idf_version: v6.0.1
+          esp_idf_version: ${{ matrix.idf }}
           target: ${{ matrix.target }}
           path: examples/esp_idf/basic
           command: idf.py set-target ${{ matrix.target }} build
@@ -190,7 +193,7 @@ jobs:
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         if: always()
         with:
-          name: esp-idf-build-logs-${{ matrix.target }}
+          name: esp-idf-build-logs-${{ matrix.idf }}-${{ matrix.target }}
           path: |
             examples/esp_idf/basic/build/**/*.log
             examples/esp_idf/basic/build/log/**

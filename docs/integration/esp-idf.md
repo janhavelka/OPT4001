@@ -1,28 +1,27 @@
 # ESP-IDF Integration
 
 The repository root is an ESP-IDF component. The [manifest](../../idf_component.yml)
-requires ESP-IDF 6.0.0 or later and lists ESP32-S2 and ESP32-S3. CI builds the
-native diagnostic application in `examples/esp_idf/basic` on both targets.
+requires ESP-IDF 5.5.5 or later and lists ESP32-S2 and ESP32-S3. CI builds the
+diagnostic console in `examples/esp_idf/basic` for both targets, with 5.5.5 and
+with 6.1. The sources of the library contain no version switch.
 
 ## Boundary
 
 - Entry point: `app_main()`.
-- I2C: `driver/i2c_master.h` with `i2c_new_master_bus()`,
-  `i2c_master_bus_add_device()`, `i2c_master_probe()`,
-  `i2c_master_transmit()`, and `i2c_master_transmit_receive()`.
-- The CLI reads nonblocking stdin with `getchar()`. Its 192-byte buffer accepts
-  191 bytes plus the terminator and discards an overlong line through the
-  next line ending. Commands can still block. Each `watch` attempt uses a
-  blocking read with a 1500 ms wait budget.
-- Timing/yield: `esp_timer_get_time()` and FreeRTOS task APIs through example
-  transport callbacks.
-- Forbidden in IDF examples: `Arduino.h`, `Wire.h`, `String`, `Serial`,
-  `TwoWire`, `ArduinoCompat`, `IdfArduinoCompat`, and compiling Arduino example
-  sources into the IDF example.
+- The console is one source for Arduino and ESP-IDF, `examples/common/Opt4001Console.cpp`.
+  `main.cpp` of each framework only starts it.
+- I2C: `testkit::BoardI2c` in `examples/common/testkit/`, on `driver/i2c_master.h`.
+  `examples/common/Opt4001Bus.h` connects it with the callbacks of the driver.
+- Serial port, time and waiting: `testkit::BoardPort` in the same folder, on the
+  console port of ESP-IDF, `esp_timer` and FreeRTOS.
+- Forbidden in the IDF example and in the shared sources: `Arduino.h`, `Wire.h`,
+  `String`, `Serial`, `TwoWire`, `ArduinoCompat` and `IdfArduinoCompat`.
+
+The console is a diagnostic tool. It has no lock for a bus that several tasks use.
 
 The driver core remains framework-neutral. Hardware access is injected through
-`Config::i2cWrite`, `Config::i2cWriteRead`, optional `Config::gpioRead`,
-`Config::nowMs`, and `Config::cooperativeYield`.
+`Config::i2cWrite`, `Config::i2cWriteRead`, optional `Config::i2cRead`,
+`Config::gpioRead`, `Config::nowMs`, and `Config::cooperativeYield`.
 
 For a single-I2C-owner task, call bus-silent `bind()`, start `startAttach()`,
 then call `poll(nowMs, 1)` from the owner loop. The default instruction budget
@@ -50,16 +49,14 @@ The application owns the I2C bus, locking, timeout policy, bus-wide reset policy
 INT GPIO setup, ISR attachment, ISR-to-task signaling, and pin lifetime. The
 driver only consumes the configured callbacks.
 
-The example disables `INT_PIN` by default (`GPIO_NUM_NC`). When enabled, it
-configures that GPIO as an input with an internal pull-up.
-Connect the required external pull-up as well (10 kOhm typical); the internal
-pull-up does not replace it. PicoStar has no INT pin.
+The example uses no INT pin by default. With `OPT4001_INT_PIN` in
+`examples/common/BoardConfig.h` it configures that GPIO as an input with an
+internal pull-up. Connect the required external pull-up as well (10 kOhm typical);
+the internal pull-up does not replace it. PicoStar has no INT pin.
 
-The example defaults to `CONFIG_FREERTOS_HZ=1000`. Conversion-poll waits and the
-cooperative hook call `vTaskDelay(1)` so IDLE and lower-priority tasks can run.
-An existing `sdkconfig` takes precedence over defaults. At 100 Hz a tick spans
-10 ms. The actual delay depends on tick phase and scheduling. Timeout checks
-still use elapsed milliseconds.
+`sdkconfig.defaults` sets `CONFIG_FREERTOS_HZ=1000`. An existing `sdkconfig` takes
+precedence over defaults. At 100 Hz a tick spans 10 ms, so a wait takes longer.
+Timeout checks still use elapsed milliseconds.
 
 `include/OPT4001/Version.h` is generated from `library.json` and committed, so a
 clean ESP-IDF checkout can include `OPT4001/OPT4001.h` without running
@@ -67,40 +64,38 @@ PlatformIO or a Python pre-generation step.
 
 ## Transport Status Mapping
 
-The example adapter preserves `esp_err_t` in `Status::detail`.
+The `i2c_master` calls return broad `esp_err_t` values and do not prove a missing
+acknowledge. `examples/common/Opt4001Bus.h` maps them so, and keeps the raw code in
+`Status::detail`:
 
-| IDF result | OPT4001 status | Notes |
+| Result of the bus class | OPT4001 status | Notes |
 | --- | --- | --- |
-| `ESP_OK` | `OK` | Transaction succeeded. |
-| `ESP_ERR_TIMEOUT` | `I2C_TIMEOUT` | Timeout is distinguishable. |
-| `ESP_ERR_INVALID_RESPONSE` | `I2C_ERROR` | Transaction-level NACK/invalid response; address vs data phase is not exposed by this transaction API. |
-| `ESP_ERR_INVALID_ARG` | `INVALID_PARAM` | Adapter/API argument failure. |
-| Missing adapter context/device handle | `INVALID_CONFIG` | Host configuration error; does not change device transport health. |
-| `ESP_ERR_INVALID_STATE` | `I2C_BUS` | Driver or bus state fault. |
-| Other `esp_err_t` | `I2C_BUS` | Raw value is kept in `detail`. |
+| Transfer completed | `OK` | |
+| `ESP_ERR_TIMEOUT` | `I2C_TIMEOUT` | Does not prove an absent device or the failed phase. |
+| Refused before the bus was used | `INVALID_PARAM` | Nothing was sent. |
+| No acknowledge of an address-only probe | `I2C_NACK_ADDR` | The only case that proves an absent address. A transfer never gives it. |
+| Any other `esp_err_t` | `I2C_ERROR` | A write may have reached the sensor. |
+
+An own adapter may use `I2C_NACK_ADDR` and `I2C_NACK_DATA` for a transfer only if its
+backend can tell the phase.
 
 `probe()` reads the full `DEVICE_ID` register pattern through this transport. A
 successful I2C read with an unexpected ID returns `DEVICE_ID_MISMATCH`; timeout,
 bus, and generic transaction failures are preserved as transport statuses.
-The example `scan` command reports ACKs only. `discover` checks the device ID
-at each supported address, reusing the active handle and creating temporary
-handles for other addresses. Use `pkg` and `addr` to select the profile at
-runtime. A response at `0x45` cannot distinguish the two packages.
+A response at `0x45` cannot distinguish the two packages.
 
 ## Example Contracts
 
 Run the CLI, framework boundary and version checks from the repository root.
 
 ```sh
+python tools/testkit/check_copy.py
 python tools/check_cli_contract.py
 python tools/check_driver_tables.py
 python tools/check_idf_example_contract.py
 python tools/check_core_timing_guard.py
 python tools/check_version_header_contract.py
 ```
-
-When adding an Arduino CLI command, add the matching native IDF command or
-document why parity is not applicable.
 
 ## Builds
 
@@ -113,5 +108,6 @@ idf.py -C examples/esp_idf/basic set-target esp32s3 build
 idf.py -C examples/esp_idf/basic set-target esp32s2 build
 ```
 
-CI runs the same target builds with Espressif's ESP-IDF CI action.
+Both work with every supported ESP-IDF version. CI runs them with Espressif's
+ESP-IDF CI action for 5.5.5 and 6.1.
 

@@ -9,8 +9,6 @@
 #include <type_traits>
 #include <initializer_list>
 
-#include "../examples/common/CliLineBuffer.h"
-
 #define private public
 #include "OPT4001/OPT4001.h"
 #undef private
@@ -462,55 +460,6 @@ void test_status_in_progress() {
   Status st{Err::IN_PROGRESS, 0, "In progress"};
   TEST_ASSERT_TRUE(st.inProgress());
   TEST_ASSERT_FALSE(st.ok());
-}
-
-void test_cli_line_buffer_trims_backspace_and_dispatches_complete_line() {
-  cli_shell::FixedLineBuffer line;
-  char output[cli_shell::FixedLineBuffer::CAPACITY]{};
-  const char input[] = "  staX\bte  \r";
-  cli_shell::LineResult result = cli_shell::LineResult::NONE;
-  for (char value : input) {
-    if (value == '\0') break;
-    result = line.push(value, output, sizeof(output));
-  }
-  TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(cli_shell::LineResult::READY),
-                          static_cast<uint8_t>(result));
-  TEST_ASSERT_EQUAL_STRING("state", output);
-}
-
-void test_cli_line_buffer_discards_entire_overlong_line_then_recovers() {
-  cli_shell::FixedLineBuffer line;
-  char output[cli_shell::FixedLineBuffer::CAPACITY]{};
-  for (size_t i = 0; i < cli_shell::FixedLineBuffer::CAPACITY + 20U; ++i) {
-    TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(cli_shell::LineResult::NONE),
-                            static_cast<uint8_t>(line.push('x', output, sizeof(output))));
-  }
-  TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(cli_shell::LineResult::TOO_LONG),
-                          static_cast<uint8_t>(line.push('\n', output, sizeof(output))));
-
-  TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(cli_shell::LineResult::NONE),
-                          static_cast<uint8_t>(line.push('i', output, sizeof(output))));
-  TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(cli_shell::LineResult::NONE),
-                          static_cast<uint8_t>(line.push('d', output, sizeof(output))));
-  TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(cli_shell::LineResult::READY),
-                          static_cast<uint8_t>(line.push('\n', output, sizeof(output))));
-  TEST_ASSERT_EQUAL_STRING("id", output);
-}
-
-void test_cli_line_buffer_handles_null_and_zero_capacity_without_ub() {
-  cli_shell::FixedLineBuffer line;
-  TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(cli_shell::LineResult::NONE),
-                          static_cast<uint8_t>(line.push('x', nullptr, 0U)));
-  TEST_ASSERT_EQUAL_UINT8(
-      static_cast<uint8_t>(cli_shell::LineResult::OUTPUT_TOO_SMALL),
-      static_cast<uint8_t>(line.push('\n', nullptr, 0U)));
-
-  char output[1]{};
-  TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(cli_shell::LineResult::NONE),
-                          static_cast<uint8_t>(line.push('x', output, sizeof(output))));
-  TEST_ASSERT_EQUAL_UINT8(
-      static_cast<uint8_t>(cli_shell::LineResult::OUTPUT_TOO_SMALL),
-      static_cast<uint8_t>(line.push('\n', output, sizeof(output))));
 }
 
 void test_error_names_are_complete_and_stable() {
@@ -7760,9 +7709,6 @@ int main() {
   RUN_TEST(test_status_ok);
   RUN_TEST(test_status_error);
   RUN_TEST(test_status_in_progress);
-  RUN_TEST(test_cli_line_buffer_trims_backspace_and_dispatches_complete_line);
-  RUN_TEST(test_cli_line_buffer_discards_entire_overlong_line_then_recovers);
-  RUN_TEST(test_cli_line_buffer_handles_null_and_zero_capacity_without_ub);
   RUN_TEST(test_error_names_are_complete_and_stable);
   RUN_TEST(test_config_defaults);
   RUN_TEST(test_settings_snapshot_preserves_legacy_aggregate_member_order);

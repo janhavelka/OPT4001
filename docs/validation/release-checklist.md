@@ -29,13 +29,14 @@ python tools/check_core_timing_guard.py
 python tools/check_cli_contract.py
 python tools/check_driver_tables.py
 python tools/check_ci_action_pins.py
+python tools/testkit/check_copy.py
 python tools/hil_opt4001_runner.py --parser-self-test
 python -m unittest discover -s tools -p 'test_*.py'
 python tools/check_idf_example_contract.py
 python tools/check_version_header_contract.py
 python tools/check_clean_consumer_package.py
 python scripts/generate_version.py check
-.\scripts\pio.cmd test -e native
+.\scripts\pio.cmd test -e native -e native_console
 .\scripts\pio.cmd run -e native_core_no_arduino
 .\scripts\pio.cmd run -e esp32s3dev
 .\scripts\pio.cmd run -e esp32s2dev
@@ -49,7 +50,7 @@ After inspecting the archive, remove only that file with
 `Remove-Item -LiteralPath $archive`. Check that builds left generated files
 unchanged.
 
-When ESP-IDF is installed, also run both [native ESP-IDF builds](../integration/esp-idf.md#builds).
+When ESP-IDF is installed, also run the [native ESP-IDF builds](../integration/esp-idf.md#builds).
 
 ## CI
 
@@ -67,14 +68,13 @@ job. Fix failures at their cause, push the corrections and verify the new SHA.
 - PlatformIO ESP32-S2 build passes.
 - Clean package consumer check passes.
 - PlatformIO package pack passes.
-- Pure ESP-IDF `esp32s3` build passes.
-- Pure ESP-IDF `esp32s2` build passes.
+- Pure ESP-IDF builds pass for `esp32s3` and `esp32s2`, with 5.5.5 and with 6.1.
 
 ## Documentation And Claims
 
 - README install instructions are current for PlatformIO, manual use, and
   ESP-IDF component use.
-- `docs/validation/hardware-validation-procedure.md` matches the CLI examples.
+- `docs/validation/hardware-validation-procedure.md` matches the console.
 - `CHANGELOG.md` has an entry for every user-visible change.
 
 ## Hardware

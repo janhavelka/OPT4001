@@ -1,49 +1,33 @@
-/**
- * @file BoardConfig.h
- * @brief Example board configuration for ESP32-S2 / ESP32-S3 reference hardware.
- *
- * These are convenience defaults for reference designs only.
- * NOT part of the library API. Override for your hardware.
- */
-
+// Pins and chip of the examples, for Arduino and ESP-IDF. Change them for your board.
 #pragma once
 
-#include <Arduino.h>
-#include <stdint.h>
+#include <driver/gpio.h>
 
-#include "examples/common/I2cTransport.h"
+// The chip that the examples use. Also as build defines.
+#ifndef OPT4001_PICOSTAR
+#define OPT4001_PICOSTAR 0  // 0: SOT-5X3, 1: PicoStar. The package decides what one step of the result means.
+#endif
+#ifndef OPT4001_I2C_ADDRESS
+#define OPT4001_I2C_ADDRESS 0x45  // SOT-5X3 by its ADDR pin: 0x44 GND, 0x45 VDD, 0x46 SDA. PicoStar: always 0x45
+#endif
+#ifndef OPT4001_INT_PIN
+#define OPT4001_INT_PIN -1  // input at INT of the SOT-5X3, -1: not connected
+#endif
 
 namespace board {
 
-static constexpr int I2C_SDA = 8;
-static constexpr int I2C_SCL = 9;
-static constexpr uint32_t I2C_FREQ_HZ = 400000;
-static constexpr uint16_t I2C_TIMEOUT_MS = 50;
+constexpr int I2C_SDA = 8;
+constexpr int I2C_SCL = 9;
+constexpr bool PICOSTAR = OPT4001_PICOSTAR != 0;
+constexpr unsigned char I2C_ADDRESS = OPT4001_I2C_ADDRESS;
+static_assert(OPT4001_I2C_ADDRESS == 0x45 || (!PICOSTAR && (OPT4001_I2C_ADDRESS == 0x44 || OPT4001_I2C_ADDRESS == 0x46)), "No OPT4001 has this address");
+constexpr int INT_PIN = OPT4001_INT_PIN;
 
-/// Optional INT pin from the SOT-5X3 package. Set to -1 to disable.
-static constexpr int INT_PIN = -1;
-
-inline bool initI2c() {
-  return transport::initWire(I2C_SDA, I2C_SCL, I2C_FREQ_HZ, I2C_TIMEOUT_MS);
+inline void beginIntPin() {
+  if (INT_PIN < 0) return;
+  gpio_set_direction(static_cast<gpio_num_t>(INT_PIN), GPIO_MODE_INPUT);
+  gpio_pullup_en(static_cast<gpio_num_t>(INT_PIN));  // INT is an open drain output
 }
-
-inline void initIntPin() {
-  if (INT_PIN >= 0) {
-    pinMode(INT_PIN, INPUT_PULLUP);
-  }
-}
-
-inline bool readIntPin(int pin, void* user) {
-  (void)user;
-  return digitalRead(pin) != 0;
-}
-
-inline void initSerial(uint32_t baud = 115200) {
-  Serial.begin(baud);
-  const uint32_t startMs = millis();
-  while (!Serial && (millis() - startMs) < 3000U) {
-    delay(10);
-  }
-}
+inline bool readPin(int pin, void*) { return gpio_get_level(static_cast<gpio_num_t>(pin)) != 0; }
 
 }  // namespace board

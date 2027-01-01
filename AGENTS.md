@@ -79,14 +79,14 @@ include/OPT4001/          - Public API headers only (Doxygen)
   Version.h               - Auto-generated (do not edit)
 src/                      - Implementation (.cpp)
 examples/
-  01_basic_bringup_cli/   - Arduino diagnostic CLI
-  esp_idf/basic/          - native ESP-IDF diagnostic CLI
-  common/                 - Example-only helpers (Log.h, BoardConfig.h,
-                            I2cTransport.h, I2cScanner.h, CliLineBuffer.h,
-                            CliShell.h, CliStyle.h, CliText.h, BusDiag.h,
-                            HealthView.h, HealthDiag.h, BuildConfig.h)
-test/                     - Native/unit tests
+  01_basic_bringup_cli/   - Diagnostic console on Arduino, only the main file
+  esp_idf/basic/          - Diagnostic console on ESP-IDF, only the main file
+  common/                 - Console and bus adapter for both frameworks
+  common/testkit/         - Copy of the shared console and bus, never edit it here
+test/test_driver/         - Native tests of the driver with a fake transport
+test/test_console/        - The shipped console with a model of the chip
 tools/                    - Repository contract checkers and the HIL runner
+tools/testkit/            - Copy of the shared test runner, never edit it here
 docs/                     - Integration, reference, and validation material
 platformio.ini
 library.json
@@ -105,9 +105,9 @@ Rules:
 Framework-boundary rules:
 - Core/public headers and `src/` must remain framework-neutral. Do not include Arduino or ESP-IDF headers there unless the exception is documented in Doxygen and this file.
 - Arduino examples may use Arduino APIs.
-- ESP-IDF examples must be native IDF examples using `app_main`, `driver/i2c_master.h`, native GPIO/timer/task APIs, and fixed C buffers or `esp_console`/argtable.
-- ESP-IDF examples must not include Arduino CLI sources or use `ArduinoCompat`, `IdfArduinoCompat`, `Arduino.h`, `Wire.h`, `String`, `Serial`, `TwoWire`, or equivalent Arduino facades.
-- Keep command parity through repo-local command contracts/checkers, not by compiling Arduino sources into ESP-IDF examples.
+- The console is one source for both frameworks. Commands belong into `examples/common/Opt4001Console.cpp`, one table row and one short function each.
+- Only the shared bus and port in `examples/common/testkit/` touch `Wire`, `driver/i2c_master.h` and the serial port.
+- The ESP-IDF example must be native IDF code: `app_main`, and no `Arduino.h`, `Wire.h`, `String`, `Serial`, `TwoWire`, `ArduinoCompat` or `IdfArduinoCompat` in it or in the shared sources.
 
 ---
 
@@ -298,7 +298,7 @@ Release steps:
 - Do not treat repeated current output-register reads as new fresh samples unless the sample counter/ready evidence says so.
 - Numeric helpers must validate exponent/mantissa/threshold ranges and must not perform undefined shifts.
 - Multi-register configuration paths must either avoid partial hardware/cache divergence or expose a dirty/resync-required state.
-- The current Arduino and ESP-IDF CLIs are diagnostic/bring-up examples unless they clearly demonstrate production bus management.
+- The console is a diagnostic/bring-up example for both frameworks, not a production bus manager.
 - Do not claim hardware, optical, interrupt, address-pin, or FIFO validation without captured evidence; native tests use a fake transport and prove source behaviour only.
 - Preserve dirty user changes. Never revert unrelated work unless the user explicitly asks.
 

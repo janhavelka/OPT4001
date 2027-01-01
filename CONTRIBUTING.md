@@ -14,8 +14,12 @@ message. Discuss breaking API changes and new dependencies first.
   `_camelCase` for members, `camelCase` for functions and `CAPS_CASE` for
   `static constexpr` constants.
 - Add a regression for changed behaviour. Driver tests use a fake transport in
-  [test/test_basic.cpp](test/test_basic.cpp). CLI and tooling tests live in
-  [tools](tools). Check both diagnostic CLIs when changing a command.
+  [test/test_driver](test/test_driver/test_basic.cpp).
+- The console test compares a whole session with `test/test_console/session.txt` and
+  the command list with `README.md`. After a wanted change run
+  `pio test -e native_console -a --write` and review the difference.
+- Never edit `examples/common/testkit/`, `test/testkit/` and `tools/testkit/`, they
+  are copies.
 - Update the Doxygen contract and relevant guides. Record user-visible changes
   under [Unreleased](CHANGELOG.md#unreleased). Keep hardware claims tied to
   [captured evidence](docs/validation/hardware-validation-procedure.md).

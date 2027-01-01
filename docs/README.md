@@ -8,7 +8,9 @@ to the [public API](../include/OPT4001/OPT4001.h).
 - [Driver contracts](integration/driver-contracts.md) covers lifecycle, health,
   clock ownership, fresh reads, FIFO consistency, recovery and CRC handling.
 - [ESP-IDF integration](integration/esp-idf.md) covers component registration,
-  the example transport, error mapping and both target builds.
+  the example transport, error mapping and the target builds.
+- [Examples and console](../examples/README.md) covers pins, build defines, the
+  start of the console and a first session.
 - [Implementation assumptions](../ASSUMPTIONS.md) explains package selection,
   interrupt handling, optical compensation and the limits of auto-range helpers.
 

@@ -1,0 +1,829 @@
+[I] library=OPT4001 lib_version=1.2.2
+[I] commit=3f9d2c41b07e5a6689fe01d2c3b4a5968770e1f2 clean=yes
+[I] framework=pc fw_version=1 target=host board=a1b2c3 start_writes=config,thresholds,int
+[I] init: OK (0), detail=0, effect=changed, verified=yes
+> help
+=== OPT4001 CLI Help ===
+[console]
+  help [group|command]             - [cached] List commands or explain one
+  version                          - [cached] Library, commit, framework, board
+  status                           - [cached] Last known state of driver and job
+  result                           - [cached] End of the last command that was not cached
+  cancel                           - [cached] Stop the running job
+  color <on|off>                   - [cached] Colour of the text for people
+[light]
+  read                             - [clears] New measurement, wait for it, with its flags
+  read forced                      - [clears] The same, the range is searched from the start
+  read <count:1..10000>            - [clears] New measurements, one row for each
+  start                            - [read] Start one measurement and do not wait (mode power)
+  start forced                     - [read] The same, the range is searched from the start
+  ready                            - [read] Has a measurement ended? sample then finds out if it is new
+  sample                           - [read] Read it when it is ready
+  value <lux|milli|micro>          - [read] The same, only the light in this unit
+  try <sample|lux>                 - [read] One turn of a loop that never waits
+  latest                           - [read] Read the result registers, ready or not
+  slot <slot:0..3>                 - [read] 0: as sample, 1 to 3: one of the stored samples
+  burst                            - [read] The new sample and the three before it
+  last                             - [cached] The sample that was read last, and its age
+  last burst                       - [cached] The four samples of the last burst
+  flags                            - [clears] Read the flags, that clears them
+  flags ready                      - [clears] Clear only the ready flag
+  flags clear                      - [clears] Clear all flags
+[chip]
+  init                             - [setting] Start the driver with addr and package, default settings
+  config                           - [read] Read all settings from the chip
+  settings                         - [cached] Settings that the driver remembers, level at INT
+  timing                           - [cached] Times and steps of the remembered settings
+  range <0..8>                     - [setting] Range 0: 459 lx, each next one doubles it (SOT-5X3)
+  range auto                       - [setting] The chip finds the range
+  ctime <0..11>                    - [setting] Time 0: 0.6, 4: 6.5, 6: 25, 8: 100, 11: 800 ms
+  mode <power|cont>                - [setting] Sleep between measurements, or measure all the time
+  quick <on|off>                   - [setting] Sleep less deep, wakes 0.5 ms faster
+  measure <range:0..12> <ctime:0..11> <power|cont> <on|off> - [setting] Range (12: auto), time, mode, quick
+  i2c-burst <on|off>               - [setting] Several registers in one transfer
+  crc                              - [cached] Does the driver look at the check sum?
+  crc <on|off>                     - [setting] Driver ends a read with a wrong check sum as an error
+  powerdown                        - [setting] Stop measuring
+  recover                          - [setting] Write the last wanted settings again
+  invalidate                       - [setting] Tell the driver that the chip lost its settings
+  end                              - [setting] Stop measuring and the driver, init starts it again
+  health                           - [cached] Counters and last errors of the driver
+[int-pin]
+  int                              - [cached] Is INT active? Needs the pin of the board
+  int dir in                       - [setting] INT lets go, a low pulse then starts a measurement
+  int dir out confirm              - [load] The chip drives INT
+  int cfg <limits|sample|fifo> confirm - [load] What INT shows: limits, each or 4 samples
+  int pol <low|high> confirm       - [load] Active level of INT
+  int latch <on|off> confirm       - [load] on: INT stays until flags, off: until the light is back
+  int faults <1|2|4|8> confirm     - [load] So many samples outside of the limits
+  int th                           - [read] Read the limits
+  int th <low:0..65535> <high:0..65535> confirm - [load] Limits as words
+  int lux <low:0.000..15000000.000> <high:0.000..15000000.000> confirm - [load] Limits in lx
+  int default confirm              - [load] Limits that no light reaches
+  int on limits <low:0.000..15000000.000> <high:0.000..15000000.000> confirm - [load] Output with limits in lx
+  int on sample confirm            - [load] Output with a pulse for each sample
+  int on fifo confirm              - [load] Output with a pulse for four samples
+  limit <word:0..65535>            - [cached] What a limit word means
+  limit lux <0.000..15000000.000>  - [cached] Word for a light
+[registers]
+  reg <reg:0..11>                  - [read] Read a register, 12 is flags and 17 is id
+  dump                             - [clears] Read registers 0 to 12, that clears the flags
+  wreg <reg:8..11> <value:0..65535> confirm - [load] Raw write, recover puts the settings back
+  config write <value:0..65535> confirm - [load] Register 10, the driver takes it over
+  intcfg write <value:0..65535> confirm - [load] Register 11, the driver takes it over
+[bus]
+  scan                             - [read] Look for devices
+  probe                            - [read] Does the chip answer with its identity?
+  probe <addr:0x08..0x77>          - [read] Does a device answer at this address?
+  id                               - [read] Read the identity
+  addr                             - [cached] Selected address and package, and the address in use
+  addr <addr:0x44..0x46>           - [cached] Select the address for init and own bind
+  package <sot|pico>               - [cached] Select the package for init and own bind
+  package use <sot|pico>           - [setting] Change it in the running driver
+  alert confirm                    - [bus] Ask who holds INT (SMBus)
+  busreset confirm                 - [bus] General call reset, then init
+  busreset apply confirm           - [bus] General call reset, then the last settings again
+  busrecover confirm               - [bus] Free a stuck bus
+[owner]
+  own                              - [cached] State of the jobs that own poll moves on
+  own bind                         - [setting] Bind to the address of addr, without clock and transfer
+  own attach                       - [setting] Check the identity and write the settings
+  own read                         - [read] Read the new sample
+  own burst                        - [read] Read the new sample and the three before it
+  own measure <range:0..12> <ctime:0..11> <power|cont> <on|off> - [setting] As measure
+  own reset confirm                - [bus] As busreset apply
+  own poll <transfers:0..255>      - [setting] Move it on with so many transfers at most
+  own unbind                       - [setting] Forget chip and settings, no transfer
+[tests]
+  stress <count:1..100000>         - [clears] Many measurements, one row for 100
+  selftest                         - [setting] All kinds of calls, INT off meanwhile
+[I] help: OK (0), detail=0, effect=none
+> help light
+=== OPT4001 CLI Help ===
+[light]
+  read                             - [clears] New measurement, wait for it, with its flags
+  read forced                      - [clears] The same, the range is searched from the start
+  read <count:1..10000>            - [clears] New measurements, one row for each
+  start                            - [read] Start one measurement and do not wait (mode power)
+  start forced                     - [read] The same, the range is searched from the start
+  ready                            - [read] Has a measurement ended? sample then finds out if it is new
+  sample                           - [read] Read it when it is ready
+  value <lux|milli|micro>          - [read] The same, only the light in this unit
+  try <sample|lux>                 - [read] One turn of a loop that never waits
+  latest                           - [read] Read the result registers, ready or not
+  slot <slot:0..3>                 - [read] 0: as sample, 1 to 3: one of the stored samples
+  burst                            - [read] The new sample and the three before it
+  last                             - [cached] The sample that was read last, and its age
+  last burst                       - [cached] The four samples of the last burst
+  flags                            - [clears] Read the flags, that clears them
+  flags ready                      - [clears] Clear only the ready flag
+  flags clear                      - [clears] Clear all flags
+[I] help: OK (0), detail=0, effect=none
+> help int th
+Usage: int th
+  Effect: read
+  Group: int-pin
+  Aliases: none
+  Text: Read the limits
+  Example: int th
+Usage: int th <low:0..65535> <high:0..65535> confirm
+  Effect: load
+  Group: int-pin
+  Aliases: none
+  Text: Limits as words
+  Example: int th 0 0xBFFF confirm
+[I] help: OK (0), detail=0, effect=none
+> version
+  library: OPT4001
+  lib_version: 1.2.2
+  commit: 3f9d2c41b07e5a6689fe01d2c3b4a5968770e1f2
+  clean: yes
+  framework: pc
+  fw_version: 1
+  target: host
+  board: a1b2c3
+  chip: OPT4001
+  start_writes: config,thresholds,int
+[I] version: OK (0), detail=0, effect=none
+> status
+  state: READY
+  settings may differ: no
+  dirty_error: OK
+  conversion: none
+  driver_job: no
+  job: none
+[I] status: OK (0), detail=0, effect=none
+> color on
+[I] color: OK (0), detail=0, effect=none
+> color off
+[I] color: OK (0), detail=0, effect=none
+> read
+[I] read: accepted, limit_ms=4000, cancel stops it
+  light: 99.998500 lx
+  codes: 228568
+  range of the value: 0
+  counter: 1
+  crc: ok
+  saturated: no
+  overload: no
+[I] read: OK (0), detail=0, effect=changed
+> read forced
+[I] read: accepted, limit_ms=4000, cancel stops it
+  light: 99.998500 lx
+  codes: 228568
+  range of the value: 0
+  counter: 2
+  crc: ok
+  saturated: no
+  overload: no
+[I] read: OK (0), detail=0, effect=changed
+> read 3
+[I] read: accepted, limit_ms=3406, cancel stops it
+  1: 99.998500 lx
+  counter: 3
+  saturated: no
+  overload: no
+  2: 99.998500 lx
+  counter: 4
+  saturated: no
+  overload: no
+  3: 99.998500 lx
+  counter: 5
+  saturated: no
+  overload: no
+[I] read: OK (0), detail=0, effect=changed, ok=3, failed=0
+> start
+[I] start: OK (0), detail=0, effect=none
+> ready
+  ready: no
+[I] ready: OK (0), detail=0, effect=none
+> sample
+  light: not read
+  codes: not read
+  range of the value: not read
+  counter: not read
+  crc: not read
+  saturated: not read
+[E] sample: MEASUREMENT_NOT_READY (9), detail=0, effect=none, Measurement not ready
+> status
+  state: READY
+  settings may differ: no
+  dirty_error: OK
+  conversion: single
+  driver_job: no
+  job: none
+[I] status: OK (0), detail=0, effect=none
+> cancel
+[I] cancel: OK (0), detail=0, effect=none, stopped=none
+> ctime 4
+[I] ctime: OK (0), detail=0, effect=changed, verified=yes
+> start
+[I] start: OK (0), detail=0, effect=none
+> ready
+  ready: yes
+[I] ready: OK (0), detail=0, effect=none
+> sample
+  light: 99.960000 lx
+  codes: 228480
+  range of the value: 0
+  counter: 7
+  crc: ok
+  saturated: no
+[I] sample: OK (0), detail=0, effect=none
+> sample
+  light: not read
+  codes: not read
+  range of the value: not read
+  counter: not read
+  crc: not read
+  saturated: not read
+[E] sample: MEASUREMENT_NOT_READY (9), detail=0, effect=none, Measurement not ready
+> start forced
+[I] start: OK (0), detail=0, effect=none
+> value micro
+  light: 99.960000 lx
+[I] value: OK (0), detail=0, effect=none
+> start
+[I] start: OK (0), detail=0, effect=none
+> value lux
+  light: 99.960 lx
+[I] value: OK (0), detail=0, effect=none
+> start
+[I] start: OK (0), detail=0, effect=none
+> value milli
+  light: 99.960 lx
+[I] value: OK (0), detail=0, effect=none
+> start
+[I] start: OK (0), detail=0, effect=none
+> try sample
+  new: yes
+  light: 99.960000 lx
+  codes: 228480
+  range of the value: 0
+  counter: 11
+  crc: ok
+  saturated: no
+[I] try: OK (0), detail=0, effect=none
+> try lux
+  new: no
+[I] try: OK (0), detail=0, effect=none
+> latest
+  light: 99.960000 lx
+  codes: 228480
+  range of the value: 0
+  counter: 11
+  crc: ok
+  saturated: no
+[I] latest: OK (0), detail=0, effect=none
+> slot 1
+  light: 99.960000 lx
+  codes: 228480
+  range of the value: 0
+  counter: 10
+  crc: ok
+  saturated: no
+[I] slot: OK (0), detail=0, effect=none
+> last
+  light: 99.960000 lx
+  codes: 228480
+  range of the value: 0
+  counter: 11
+  crc: ok
+  saturated: no
+  full range: 459.000 lx
+  one step: 0.056000 lx
+  read at: 2116 ms
+  age: 42 ms
+[I] last: OK (0), detail=0, effect=none
+> mode cont
+[I] mode: OK (0), detail=0, effect=changed, verified=yes
+> burst
+  light: 99.960000 lx
+  codes: 228480
+  range of the value: 0
+  counter: 14
+  crc: ok
+  saturated: no
+  measurements before the newest: 0
+  light: 99.960000 lx
+  codes: 228480
+  range of the value: 0
+  counter: 13
+  crc: ok
+  saturated: no
+  measurements before the newest: 1
+  light: 99.960000 lx
+  codes: 228480
+  range of the value: 0
+  counter: 12
+  crc: ok
+  saturated: no
+  measurements before the newest: 2
+  light: 99.960000 lx
+  codes: 228480
+  range of the value: 0
+  counter: 11
+  crc: ok
+  saturated: no
+  measurements before the newest: 3
+[I] burst: OK (0), detail=0, effect=none
+> last burst
+  light: 99.960000 lx
+  codes: 228480
+  range of the value: 0
+  counter: 14
+  crc: ok
+  saturated: no
+  measurements before the newest: 0
+  light: 99.960000 lx
+  codes: 228480
+  range of the value: 0
+  counter: 13
+  crc: ok
+  saturated: no
+  measurements before the newest: 1
+  light: 99.960000 lx
+  codes: 228480
+  range of the value: 0
+  counter: 12
+  crc: ok
+  saturated: no
+  measurements before the newest: 2
+  light: 99.960000 lx
+  codes: 228480
+  range of the value: 0
+  counter: 11
+  crc: ok
+  saturated: no
+  measurements before the newest: 3
+[I] last burst: OK (0), detail=0, effect=none
+> mode power
+[I] mode: OK (0), detail=0, effect=changed, verified=yes
+> flags
+  overload: no
+  ready: yes
+  above_high: no
+  below_low: no
+[I] flags: OK (0), detail=0, effect=changed
+> flags ready
+[I] flags ready: OK (0), detail=0, effect=changed
+> flags clear
+[I] flags clear: OK (0), detail=0, effect=changed
+> init
+[I] init: OK (0), detail=0, effect=changed, verified=yes
+> config
+  range: auto
+  ctime: 8
+  mode: power
+  quick: off
+  burst: on
+  int_dir: out
+  int_cfg: limits
+  int_latch: on
+  int_pol: low
+  int_faults: 1
+  low limit as word: 0
+  high limit as word: 49151
+  low limit: 0.000000 lx
+  high limit: 939294.720000 lx
+  check_crc: on
+[I] config: OK (0), detail=0, effect=none
+> settings
+  range: auto
+  ctime: 8
+  mode: power
+  quick: off
+  burst: on
+  int_dir: out
+  int_cfg: limits
+  int_latch: on
+  int_pol: low
+  int_faults: 1
+  low limit as word: 0
+  high limit as word: 49151
+  low limit: 0.000000 lx
+  high limit: 939294.720000 lx
+  check_crc: on
+  package: sot
+  int_level: high
+[I] settings: OK (0), detail=0, effect=none
+> timing
+  conversion: 100.000 ms
+  one measurement: 100.500 ms
+  with forced range: 101.000 ms
+  effective bits: 17
+  full range: 117441.000 lx
+  one step: 0.896000 lx
+  one code: 0.000437500 lx
+[I] timing: OK (0), detail=0, effect=none
+> range 3
+[I] range: OK (0), detail=0, effect=changed, verified=yes
+> range auto
+[I] range: OK (0), detail=0, effect=changed, verified=yes
+> range 9
+[E] range: BAD_ARGUMENT (-), detail=1, effect=none, usage: range <0..8> | range auto
+> ctime 5
+[I] ctime: OK (0), detail=0, effect=changed, verified=yes
+> quick on
+[I] quick: OK (0), detail=0, effect=changed, verified=yes
+> measure 12 4 power off
+[I] measure: OK (0), detail=0, effect=changed, verified=yes
+> i2c-burst off
+[I] i2c-burst: OK (0), detail=0, effect=changed, verified=yes
+> i2c-burst on
+[I] i2c-burst: OK (0), detail=0, effect=changed, verified=yes
+> crc
+  check_crc: on
+[I] crc: OK (0), detail=0, effect=none
+> crc off
+[I] crc: OK (0), detail=0, effect=none
+> crc on
+[I] crc: OK (0), detail=0, effect=none
+> powerdown
+[I] powerdown: OK (0), detail=0, effect=changed, verified=yes
+> int
+  INT is active: no
+[I] int: OK (0), detail=0, effect=none
+> int dir out
+[W] would change: INT may switch what is connected to it
+[W] type: int dir out confirm
+[E] int dir: CONFIRM_MISSING (-), detail=0, effect=none, nothing was sent
+> int dir out confirm
+[I] int dir: OK (0), detail=0, effect=changed, verified=yes
+> int cfg sample confirm
+[I] int cfg: OK (0), detail=0, effect=changed, verified=yes
+> int cfg limits confirm
+[I] int cfg: OK (0), detail=0, effect=changed, verified=yes
+> int pol high confirm
+[I] int pol: OK (0), detail=0, effect=changed, verified=yes
+> int pol low confirm
+[I] int pol: OK (0), detail=0, effect=changed, verified=yes
+> int latch off confirm
+[I] int latch: OK (0), detail=0, effect=changed, verified=yes
+> int latch on confirm
+[I] int latch: OK (0), detail=0, effect=changed, verified=yes
+> int faults 2 confirm
+[I] int faults: OK (0), detail=0, effect=changed, verified=yes
+> int th 0x1100 0x2200 confirm
+[I] int th: OK (0), detail=0, effect=changed, verified=yes
+> int lux 10 1000 confirm
+[I] int lux: OK (0), detail=0, effect=changed, verified=yes
+> int th
+  low limit as word: 89
+  high limit as word: 10424
+  low limit: 9.968 lx
+  high limit: 999.936 lx
+[I] int th: OK (0), detail=0, effect=none
+> int default confirm
+[I] int default: OK (0), detail=0, effect=changed, verified=yes
+> int faults 1 confirm
+[I] int faults: OK (0), detail=0, effect=changed, verified=yes
+> int on limits 10 50 confirm
+[I] int on: OK (0), detail=0, effect=changed, verified=yes
+> start
+[I] start: OK (0), detail=0, effect=none
+> int
+  INT is active: yes
+[I] int: OK (0), detail=0, effect=none
+> alert confirm
+  addr: 0x45
+  side: high
+[I] alert: OK (0), detail=0, effect=changed, verified=no
+> sample
+  light: 99.960000 lx
+  codes: 228480
+  range of the value: 0
+  counter: 5
+  crc: ok
+  saturated: no
+[I] sample: OK (0), detail=0, effect=none
+> flags
+  overload: no
+  ready: yes
+  above_high: yes
+  below_low: no
+[I] flags: OK (0), detail=0, effect=changed
+> int on sample confirm
+[I] int on: OK (0), detail=0, effect=changed, verified=yes
+> int on fifo confirm
+[I] int on: OK (0), detail=0, effect=changed, verified=yes
+> int dir in
+[I] int dir: OK (0), detail=0, effect=changed, verified=yes
+> limit 0xBFFF
+  codes: 2146959360
+  light: 939294.720000 lx
+[I] limit: OK (0), detail=0, effect=none
+> limit lux 100
+  word: 893
+  really: 100.016 lx
+[I] limit: OK (0), detail=0, effect=none
+> recover
+[I] recover: OK (0), detail=0, effect=changed, verified=yes
+> reg 10
+  value: 0x3108
+[I] reg: OK (0), detail=0, effect=none
+> dump
+  reg: 0
+  value: 0x037c
+  reg: 1
+  value: 0x8058
+  reg: 2
+  value: 0x037c
+  reg: 3
+  value: 0x8049
+  reg: 4
+  value: 0x037c
+  reg: 5
+  value: 0x803a
+  reg: 6
+  value: 0x037c
+  reg: 7
+  value: 0x802b
+  reg: 8
+  value: 0x0059
+  reg: 9
+  value: 0x01be
+  reg: 10
+  value: 0x3108
+  reg: 11
+  value: 0x800d
+  reg: 12
+  value: 0x0000
+[I] dump: OK (0), detail=0, effect=changed
+> wreg 8 0x1234 confirm
+[I] wreg: OK (0), detail=0, effect=changed, verified=yes
+> status
+  state: READY
+  settings may differ: yes
+  dirty_error: OK
+  conversion: none
+  driver_job: no
+  job: none
+[I] status: OK (0), detail=0, effect=none
+> config
+  range: auto
+  ctime: 4
+  mode: power
+  quick: off
+  burst: on
+  int_dir: in
+  int_cfg: fifo
+  int_latch: on
+  int_pol: low
+  int_faults: 1
+  low limit as word: 4660
+  high limit as word: 446
+  low limit: 126.336000 lx
+  high limit: 49.952000 lx
+  check_crc: on
+[I] config: OK (0), detail=0, effect=none
+> invalidate
+[I] invalidate: OK (0), detail=0, effect=none
+> read
+  light: not read
+  codes: not read
+  range of the value: not read
+  counter: not read
+  crc: not read
+  saturated: not read
+  overload: not read
+[E] read: CONFIG_UNKNOWN (19), detail=0, effect=none, Sensor settings unknown, call recover()
+> recover
+[I] recover: OK (0), detail=0, effect=changed, verified=yes
+> config write 0x3108 confirm
+[I] config write: OK (0), detail=0, effect=changed, verified=yes
+> intcfg write 0x8011 confirm
+[I] intcfg write: OK (0), detail=0, effect=changed, verified=yes
+> health
+  state: READY
+  online: yes
+  failures in a row: 0
+  total_failed: 0
+  total_ok: 237
+  last good transfer at: 3418 ms
+  last failed transfer at: 0 ms
+  last_error: OK
+  last_detail: 0
+  dirty_error: OK
+  dirty_detail: 0
+[I] health: OK (0), detail=0, effect=none
+> scan
+[I] scan: accepted, limit_ms=60000, cancel stops it
+  0x45
+[I] scan: OK (0), detail=0, effect=none, found=1
+> probe
+  OPT4001 at: 0x45
+[I] probe: OK (0), detail=0, effect=none
+> probe 0x46
+[E] probe: I2C_NACK_ADDR (12), detail=-1, effect=none, Nobody answers at this address
+> id
+  identity: 0x0121
+  match: yes
+[I] id: OK (0), detail=0, effect=none
+> addr
+  selected: 0x45
+  package: sot
+  used: 0x45
+[I] addr: OK (0), detail=0, effect=none
+> addr 0x45
+  selected: 0x45
+  package: sot
+  used: 0x45
+[I] addr: OK (0), detail=0, effect=none
+> package sot
+  selected: 0x45
+  package: sot
+  used: 0x45
+[I] package: OK (0), detail=0, effect=none
+> package use sot
+[I] package use: OK (0), detail=0, effect=none
+> busreset
+[W] would change: every device that knows the general call loses its settings
+[W] type: busreset confirm
+[E] busreset: CONFIRM_MISSING (-), detail=0, effect=none, nothing was sent
+> busreset confirm
+[I] busreset: OK (0), detail=0, effect=changed, verified=yes
+> read
+  light: not read
+  codes: not read
+  range of the value: not read
+  counter: not read
+  crc: not read
+  saturated: not read
+  overload: not read
+[E] read: NOT_INITIALIZED (1), detail=0, effect=none, Driver not initialized
+> init
+[I] init: OK (0), detail=0, effect=changed, verified=yes
+> busreset apply confirm
+[I] busreset apply: OK (0), detail=0, effect=changed, verified=yes
+> busrecover confirm
+[I] busrecover: OK (0), detail=0, effect=changed, verified=yes
+> own
+  bound: yes
+  initialized: yes
+  driver_job: no
+  last_status: OK
+  a sample is stored: no
+  new samples since the start: 0
+  clock: yes
+[I] own: OK (0), detail=0, effect=none
+> own unbind
+[I] own unbind: OK (0), detail=0, effect=none
+> own bind
+[I] own bind: OK (0), detail=0, effect=none
+> own attach
+[I] own attach: accepted, limit_ms=86400000, cancel stops it
+>> own poll 3
+  transfers: 3
+  done: no
+[I] own poll: OK (0), detail=0, effect=changed, verified=no
+> >> own poll 3
+  transfers: 2
+  done: yes
+[I] own poll: OK (0), detail=0, effect=changed, verified=no
+> 
+[I] own attach: OK (0), detail=0, effect=changed, verified=yes
+> init
+[I] init: OK (0), detail=0, effect=changed, verified=yes
+> ctime 4
+[I] ctime: OK (0), detail=0, effect=changed, verified=yes
+> mode cont
+[I] mode: OK (0), detail=0, effect=changed, verified=yes
+> own read
+[I] own read: accepted, limit_ms=86400000, cancel stops it
+>> own poll 1
+  transfers: 1
+  done: no
+[I] own poll: OK (0), detail=0, effect=none
+> >> own poll 1
+  transfers: 1
+  done: yes
+[I] own poll: OK (0), detail=0, effect=none
+> 
+  light: 99.960000 lx
+  codes: 228480
+  range of the value: 0
+  counter: 15
+  crc: ok
+  saturated: no
+[I] own read: OK (0), detail=0, effect=none
+> own burst
+[I] own burst: accepted, limit_ms=86400000, cancel stops it
+>> own poll 8
+  transfers: 2
+  done: yes
+[I] own poll: OK (0), detail=0, effect=none
+> 
+  light: 99.960000 lx
+  codes: 228480
+  range of the value: 0
+  counter: 9
+  crc: ok
+  saturated: no
+  measurements before the newest: 0
+  light: 99.960000 lx
+  codes: 228480
+  range of the value: 0
+  counter: 8
+  crc: ok
+  saturated: no
+  measurements before the newest: 1
+  light: 99.960000 lx
+  codes: 228480
+  range of the value: 0
+  counter: 7
+  crc: ok
+  saturated: no
+  measurements before the newest: 2
+  light: 99.960000 lx
+  codes: 228480
+  range of the value: 0
+  counter: 6
+  crc: ok
+  saturated: no
+  measurements before the newest: 3
+[I] own burst: OK (0), detail=0, effect=none
+> own measure 12 3 cont on
+[I] own measure: accepted, limit_ms=86400000, cancel stops it
+>> own poll 0
+  transfers: 0
+  done: no
+[I] own poll: OK (0), detail=0, effect=none
+> >> own poll 8
+  transfers: 4
+  done: yes
+[I] own poll: OK (0), detail=0, effect=changed, verified=no
+> 
+[I] own measure: OK (0), detail=0, effect=changed, verified=yes
+> own reset confirm
+[I] own reset: accepted, limit_ms=86400000, cancel stops it
+>> own poll 1
+  transfers: 1
+  done: no
+[I] own poll: OK (0), detail=0, effect=changed, verified=no
+> >> cancel
+[I] cancel: OK (0), detail=0, effect=none, stopped=own reset
+> 
+[E] own reset: CANCELLED (-), detail=0, effect=changed, verified=no, settings=unknown, stopped by cancel
+> recover
+[E] recover: NOT_INITIALIZED (1), detail=0, effect=none, Driver not initialized
+> init
+[I] init: OK (0), detail=0, effect=changed, verified=yes
+> ctime 0
+[I] ctime: OK (0), detail=0, effect=changed, verified=yes
+> own poll 1
+[E] own poll: NO_JOB (-), detail=0, effect=none, no job waits for a step
+> stress 250
+[I] stress: accepted, limit_ms=152000, cancel stops it
+  1: 99.456000 to 99.456000 lx, failed 0 of 100
+  101: 99.456000 to 99.456000 lx, failed 0 of 100
+  201: 99.456000 to 99.456000 lx, failed 0 of 50
+[I] stress: OK (0), detail=0, effect=changed, ok=250, failed=0, overload=0, saturated=0
+> stress 5000
+[I] stress: accepted, limit_ms=3021000, cancel stops it
+>> cancel
+[I] cancel: OK (0), detail=0, effect=none, stopped=stress
+> 
+  1: 99.456000 to 99.456000 lx, failed 0 of 20
+[E] stress: CANCELLED (-), detail=0, effect=changed, ok=20, failed=0, overload=0, saturated=0, stopped by cancel
+> result
+  for: 0
+  name: stress
+  code: CANCELLED
+  detail: 0
+  effect: changed
+  rows: 1
+  ok: 20
+  failed: 0
+  overload: 0
+  saturated: 0
+[I] result: OK (0), detail=0, effect=none
+> recover
+[I] recover: OK (0), detail=0, effect=changed, verified=yes
+> selftest
+[I] selftest: accepted, limit_ms=30000, cancel stops it
+  identity
+  setters
+  single
+  blocking
+  staged
+  history
+[I] selftest: OK (0), detail=0, effect=changed, restored=yes
+> reset
+[E] reset: UNKNOWN_COMMAND (-), detail=0, effect=none, type help
+> gain 1
+[E] gain: UNKNOWN_COMMAND (-), detail=0, effect=none, type help
+> end
+[I] end: OK (0), detail=0, effect=changed, verified=yes
+> read
+  light: not read
+  codes: not read
+  range of the value: not read
+  counter: not read
+  crc: not read
+  saturated: not read
+  overload: not read
+[E] read: NOT_INITIALIZED (1), detail=0, effect=none, Driver not initialized
+> init
+[I] init: OK (0), detail=0, effect=changed, verified=yes
+> 

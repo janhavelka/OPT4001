@@ -28,10 +28,17 @@ do not represent published releases.
   `Config::i2cRead` callback.
 - Health counters, stable status and state names, settings snapshots and
   diagnostics for uncertain hardware configuration.
-- Arduino and native ESP-IDF diagnostic CLIs for ESP32-S2 and ESP32-S3,
+- A diagnostic console for ESP32-S2 and ESP32-S3, the same on Arduino and ESP-IDF,
   a serial hardware validation runner and a [board procedure](docs/validation/hardware-validation-procedure.md).
-- Fake-transport tests, CLI and tooling regressions, strict C++ compilation,
-  package consumer checks and CI builds for both targets and frameworks.
+- Tests of the driver with a fake transport and of the shipped console with a model
+  of the chip, strict C++ compilation, package consumer checks and CI builds for
+  both targets and frameworks.
+- `examples/README.md` and a list of all console commands in the README.
+- New console commands: `status`, `result`, `cancel`, `help <group>`, `help <command>`,
+  `latest`, `value`, `probe <addr>`, `last burst`, `package use`, `alert`,
+  `busrecover`, `invalidate`, `int on` and `limit`. `cancel` stops every command that
+  runs.
+- The build define `OPT4001_INT_PIN` of the examples, for a wire at INT.
 
 ### Changed
 
@@ -64,8 +71,70 @@ do not represent published releases.
 - `recover()` reads the four setting registers back and needs nine transfers.
 - Lux thresholds round to the nearest representable value. The 64-bit
   threshold conversion preserves the full encoded range.
-- Both CLIs use bounded command storage and cooperative stress sessions.
-  ESP-IDF uses native I2C, GPIO, timers and tasks.
+- The console is new and now the same on Arduino and ESP-IDF. It is on the shared
+  parts in `examples/common/testkit/`. Every command ends with one line that has
+  code, detail and effect, a program can send requests with a checksum, and no
+  command blocks the input. The driver codes `BUSY` and `CANCELLED` are shown as
+  `DRIVER_BUSY` and `DRIVER_CANCELLED`, because the short words belong to the
+  command that runs.
+- These console words do something else than before:
+
+  | Command | Before | Now |
+  | --- | --- | --- |
+  | `status` | Read the flags and cleared them | State of driver and job from RAM, use `flags` |
+  | `config`, `cfg` | Register 10, or live and remembered settings | All settings, read from the chip |
+  | `settings` | The same as `cfg` | Only the remembered settings |
+  | `addr <a>`, `pkg <p>` | Started the driver with it | `addr` and `package` only select it, then `init` |
+  | `init` | On Arduino with the compiled package and address | With what `addr` and `package` selected |
+  | `probe` | Refused without a started driver | Asks the chip that has answered last then |
+  | `sample` | The stored sample | Reads a new one, `last` shows the stored one |
+  | `read` | Light and frame | Also reads and clears the flags, for `overload` |
+  | `read <n>` | 1 to 20 | 1 to 10000, `cancel` stops it |
+  | `stress` | 10 reads without a number | Needs the number, up to 100000, one row for each 100 reads |
+  | `burst` | Showed or set the transfer mode | Reads the four samples, `i2c-burst` sets the mode |
+  | `slot <n>` | Waited for a new sample first on Arduino | Reads at once |
+  | `int` | On Arduino register 11 and the limits | Is INT active? |
+  | `int th <low> <high>` | Limits in lx and INT as output | Only the limits, as words. `int lux` takes lx, `int on limits` also switches INT on |
+  | `int cfg <f>` | `threshold`, `conv`, `fifo`, a number on ESP-IDF | `limits`, `sample`, `fifo` |
+  | `int pol`, `int latch`, `int dir` | Numbers on ESP-IDF | `low` and `high`, `on` and `off`, `in` and `out` |
+  | `measure <r> ...` | `auto` and a missing last argument | 12 is automatic, all four arguments |
+  | `reg <r>` | Any register, also 12 | 0 to 11. 12 is `flags`, because a read clears it, and 17 is `id` |
+  | `wreg <r> <v>` | Any register | 8 to 11 |
+  | `scan` | A map of all addresses, 400 kHz | The addresses from 0x08 on that answer, at 100 kHz |
+  | `selftest` | Could leave other settings after an error | Puts the old settings back, reads them again and says `restored=yes` |
+  | Other words for a value, for example `crc 1` or `mode continuous` | Taken | Refused, `help` lists the words |
+  | Commands for INT, raw writes, general call reset | Ran at once | Need the last word `confirm` |
+  | Any command during a job | Partly moved the job on | `BUSY` |
+
+- These commands have a new name:
+
+  | Before | Now |
+  | --- | --- |
+  | `readburst`, `fifo` | `burst`, which no longer starts a measurement: `start` first |
+  | `lux`, `mlux`, `ulux` | `value lux`, `value milli`, `value micro`, `start` first too |
+  | `read force`, `readblocking`, `start force` | `read forced`, `read`, `start forced` |
+  | `tryread`, `trylux`, `raw` | `try sample`, `try lux`, `latest` |
+  | `poll`, `drdy` | `ready` |
+  | `sampleage`, `snapshot`, `identify`, `scale` | `last`, `settings`, `id`, `timing` |
+  | `state`, `online` | `health` or `status` |
+  | `qwake`, `quickwake`, `pkg` | `quick`, `package` |
+  | `int ready`, `int fifo`, `intpin` | `int on sample`, `int on fifo`, `int` |
+  | `latch`, `pol`, `fault` | `int latch`, `int pol`, `int faults` |
+  | `threshold`, `threshold raw`, `threshold default` | `int lux` and `int th`, `int default` |
+  | `thcalc`, `thdecode`, `intcfg` | `limit lux`, `limit`, `config` |
+  | `flags readyclear`, `clearflags` | `flags ready`, `flags clear` |
+  | `reset`, `resetreapply` | `busreset`, `busreset apply` |
+  | `bind`, `attach`, `unbind`, `job ...` | `own bind`, `own attach`, `own unbind`, `own ...` |
+  | `watch`, `stop` | `read <n>` or `stress <n>`, `cancel` |
+  | `selfcheck`, `discover` | `selftest`, `scan` and then `id` |
+
+- The examples run I2C at 380 kHz instead of 400 kHz, because the ESP32 holds SCL
+  low for only 1250 ns at 400 kHz and Fast mode asks for 1300 ns.
+- The lowest ESP-IDF version is 5.5.5 instead of 6.0.0. CI builds the example with
+  5.5.5 and 6.1, each for ESP32-S3 and ESP32-S2.
+- `GIT_COMMIT` of a PlatformIO build has all 40 digits instead of a short number, so
+  the hardware test runner can compare it with its checkout. `GIT_STATUS` is
+  `unknown` instead of `clean` if Git cannot tell the state. `VERSION_FULL` shows both.
 - `library.json` supplies version metadata for the committed version header,
   ESP-IDF component, Doxygen and security support table.
 - Driver snapshots now use the cached sample and readiness flag directly.
@@ -107,19 +176,27 @@ do not represent published releases.
   Preserve readiness on movement. Reject unsupported PicoStar INT use.
 - Retain desired settings and record the first uncertain write, including
   typed configuration, power-down and the initial low threshold.
-- Restore previous CLI profiles after failed changes, reject truncated
-  commands and validate measurement arguments. Finish Arduino watch sessions
-  after the last failed readiness check and avoid restoring uncaptured
-  thresholds during self-test.
 - Report ESP32 Wire initialization failure. Preserve ambiguous Wire failures
   as `I2C_ERROR` so uncertain writes can trigger resynchronization.
-- Correct the ESP-IDF conversion-time, FIFO and interrupt commands used in
-  serial validation. Treat CLI usage diagnostics as failures.
 
 ### Removed
 
 - Framework timing fallbacks from the driver, unused Arduino/Wire native
-  test stubs, duplicate CLI helpers and redundant private state.
+  test stubs and redundant private state.
+- Console commands `healthmon` and `verbose` (every command shows its result and
+  effect), `stress_mix` (its calls are in `selftest`), `diag` (use `config`, `settings`
+  and `health`), `demo`, `regs` (use `dump` or `reg`), `flags raw`, `status_raw`, `adc2lux` and
+  `raw2lux` (each sample shows its code and its light), `?`, and `range`, `ctime`,
+  `mode`, `quick`, `i2c-burst`, `int latch` and the like without a value (use `config`
+  or `settings`). Commands in upper case are refused.
+- These values of the old console: the mantissa, the check sum bits, the raw words
+  beside a decoded register (use `reg`), the register names in `dump`, the reserved bits,
+  the parts of the identity, the success rate, the build time, the callbacks and limits
+  of the driver, the counter gaps and the rate of `watch`, and the table of all
+  ranges. `timing` shows the full range and the step of the range in use.
+- The own I2C and console helpers of the examples (`I2cTransport.h`, `I2cScanner.h`,
+  `HealthView.h`, `CliStyle.h`, `Log.h` and others, and `Opt4001IdfI2cTransport`).
+  `examples/common/Opt4001Bus.h` replaces the transport for both frameworks.
 - Completed implementation prompts, superseded audit reports and obsolete
   validation records. The maintained [documentation index](docs/README.md)
   links the current contracts, reference notes and verification procedures.

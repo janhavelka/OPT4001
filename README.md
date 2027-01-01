@@ -55,42 +55,39 @@ Keep the component directory named `OPT4001` and add it to
 `EXTRA_COMPONENT_DIRS` before including `project.cmake`. Use
 `REQUIRES OPT4001` in the consuming component. See the
 [ESP-IDF guide](docs/integration/esp-idf.md) for a CMake example, the
-native transport and build commands.
+I2C callbacks and build commands. It needs ESP-IDF 5.5.5 or newer.
 
 ## Quick start
 
 This Arduino-ESP32 sketch uses a dedicated bus. Copy the example adapter
-[I2cTransport.h](examples/common/I2cTransport.h) beside your `main.cpp` or
-sketch. It is example code, separate from the public driver API. Change the
-pins and package for your board. The default configuration uses auto-range,
+[Opt4001Bus.h](examples/common/Opt4001Bus.h) and the folder
+[testkit](examples/common/testkit/) beside your `main.cpp` or sketch. They
+are example code, separate from the public driver API. Any other I2C code
+works too: `Config` takes two callbacks, `i2cWrite` and `i2cWriteRead`. Change
+the pins and package for your board. The default configuration uses auto-range,
 100 ms conversions and power-down between one-shots.
 
 ```cpp
 #include <Arduino.h>
 #include <Wire.h>
-#include <freertos/FreeRTOS.h>
-#include <freertos/task.h>
 #include "OPT4001/OPT4001.h"
-#include "I2cTransport.h"
+#include "Opt4001Bus.h"
+#include "testkit/testkit_i2c_port.h"
 
 OPT4001::OPT4001 sensor;
+testkit::BoardI2c bus;  // Wire on Arduino, i2c_master.h on ESP-IDF
 
 void setup() {
   Serial.begin(115200);
-  constexpr uint16_t timeoutMs = 50;
-  if (!Wire.begin(8, 9, 400000)) {
+  if (bus.begin(8, 9) != 0) {  // SDA, SCL
     Serial.println("I2C setup failed");
     return;
   }
-  Wire.setTimeOut(timeoutMs);
 
   OPT4001::Config cfg;
   cfg.packageVariant = OPT4001::PackageVariant::SOT_5X3;
   cfg.i2cAddress = 0x45;
-  cfg.i2cTimeoutMs = timeoutMs;
-  cfg.i2cUser = &Wire;
-  cfg.i2cWrite = transport::wireWrite;
-  cfg.i2cWriteRead = transport::wireWriteRead;
+  opt4001_bus::connect(cfg, bus);
   cfg.nowMs = [](void*) -> uint32_t { return millis(); };
   cfg.cooperativeYield = [](void*) { vTaskDelay(1); };
 
@@ -115,10 +112,9 @@ void loop() {
 ```
 
 This example prints failed reads and tries again. After the sensor lost power
-or the bus failed, call `recover()` to write the settings again. The example
-adapter relies on the Wire timeout set
-by the bus owner. On ESP32, Wire result 2 can indicate several failures,
-so the adapter reports `I2C_ERROR` and preserves the code in `Status::detail`.
+or the bus failed, call `recover()` to write the settings again. On ESP32 a
+missing acknowledge looks like other errors of a transfer, so the adapter
+reports `I2C_ERROR` and keeps the code of the framework in `Status::detail`.
 
 ## Reading samples
 
@@ -165,7 +161,7 @@ In continuous mode it also needs 16 looks in a row without a new sample.
 Set `Config::clockStepMs` if the clock advances in steps above 1 ms, for
 example 10 for a FreeRTOS tick clock at 100 Hz.
 
-| CLI index | Conversion setting | Time (µs) | Rounded up (ms) | Effective bits |
+| Index | Conversion setting | Time (µs) | Rounded up (ms) | Effective bits |
 | ---: | --- | ---: | ---: | ---: |
 | 0 | `US_600` | 600 | 1 | 9 |
 | 1 | `MS_1` | 1000 | 1 | 10 |
@@ -280,11 +276,119 @@ compares both tables with the code.
 
 ## Examples
 
-The [Arduino CLI](examples/01_basic_bringup_cli/main.cpp) and
-[native ESP-IDF CLI](examples/esp_idf/basic/main/main.cpp) are diagnostic
-examples. Check board pins before flashing. Start with `help`, `version`,
-`probe`, `id` and `cfg` at 115200 baud. Use `read` for a measurement.
-`diag` skips FLAGS. `selftest` can consume flags and run recovery.
+| Example | What it is |
+| --- | --- |
+| `examples/01_basic_bringup_cli/` | The diagnostic console on Arduino |
+| `examples/esp_idf/basic/` | The same console on ESP-IDF |
+
+`examples/common/` is example-only glue and is not part of the library. The
+console is a diagnostic tool, not a production bus manager. It has no lock for
+a bus that several tasks use. [examples/README.md](examples/README.md) says how
+to set the pins, start the console and use it.
+
+### Console commands
+
+The console reaches every call of the driver and every register. Commands of the
+classes `load` and `bus` act on something outside of the chip and run only with
+the last word `confirm`. A program can send the same commands as requests with a
+checksum. The native test compares this list with the console.
+
+<!-- commands -->
+```text
+[console]
+  help [group|command]             - [cached] List commands or explain one
+  version                          - [cached] Library, commit, framework, board
+  status                           - [cached] Last known state of driver and job
+  result                           - [cached] End of the last command that was not cached
+  cancel                           - [cached] Stop the running job
+  color <on|off>                   - [cached] Colour of the text for people
+[light]
+  read                             - [clears] New measurement, wait for it, with its flags
+  read forced                      - [clears] The same, the range is searched from the start
+  read <count:1..10000>            - [clears] New measurements, one row for each
+  start                            - [read] Start one measurement and do not wait (mode power)
+  start forced                     - [read] The same, the range is searched from the start
+  ready                            - [read] Has a measurement ended? sample then finds out if it is new
+  sample                           - [read] Read it when it is ready
+  value <lux|milli|micro>          - [read] The same, only the light in this unit
+  try <sample|lux>                 - [read] One turn of a loop that never waits
+  latest                           - [read] Read the result registers, ready or not
+  slot <slot:0..3>                 - [read] 0: as sample, 1 to 3: one of the stored samples
+  burst                            - [read] The new sample and the three before it
+  last                             - [cached] The sample that was read last, and its age
+  last burst                       - [cached] The four samples of the last burst
+  flags                            - [clears] Read the flags, that clears them
+  flags ready                      - [clears] Clear only the ready flag
+  flags clear                      - [clears] Clear all flags
+[chip]
+  init                             - [setting] Start the driver with addr and package, default settings
+  config                           - [read] Read all settings from the chip
+  settings                         - [cached] Settings that the driver remembers, level at INT
+  timing                           - [cached] Times and steps of the remembered settings
+  range <0..8>                     - [setting] Range 0: 459 lx, each next one doubles it (SOT-5X3)
+  range auto                       - [setting] The chip finds the range
+  ctime <0..11>                    - [setting] Time 0: 0.6, 4: 6.5, 6: 25, 8: 100, 11: 800 ms
+  mode <power|cont>                - [setting] Sleep between measurements, or measure all the time
+  quick <on|off>                   - [setting] Sleep less deep, wakes 0.5 ms faster
+  measure <range:0..12> <ctime:0..11> <power|cont> <on|off> - [setting] Range (12: auto), time, mode, quick
+  i2c-burst <on|off>               - [setting] Several registers in one transfer
+  crc                              - [cached] Does the driver look at the check sum?
+  crc <on|off>                     - [setting] Driver ends a read with a wrong check sum as an error
+  powerdown                        - [setting] Stop measuring
+  recover                          - [setting] Write the last wanted settings again
+  invalidate                       - [setting] Tell the driver that the chip lost its settings
+  end                              - [setting] Stop measuring and the driver, init starts it again
+  health                           - [cached] Counters and last errors of the driver
+[int-pin]
+  int                              - [cached] Is INT active? Needs the pin of the board
+  int dir in                       - [setting] INT lets go, a low pulse then starts a measurement
+  int dir out confirm              - [load] The chip drives INT
+  int cfg <limits|sample|fifo> confirm - [load] What INT shows: limits, each or 4 samples
+  int pol <low|high> confirm       - [load] Active level of INT
+  int latch <on|off> confirm       - [load] on: INT stays until flags, off: until the light is back
+  int faults <1|2|4|8> confirm     - [load] So many samples outside of the limits
+  int th                           - [read] Read the limits
+  int th <low:0..65535> <high:0..65535> confirm - [load] Limits as words
+  int lux <low:0.000..15000000.000> <high:0.000..15000000.000> confirm - [load] Limits in lx
+  int default confirm              - [load] Limits that no light reaches
+  int on limits <low:0.000..15000000.000> <high:0.000..15000000.000> confirm - [load] Output with limits in lx
+  int on sample confirm            - [load] Output with a pulse for each sample
+  int on fifo confirm              - [load] Output with a pulse for four samples
+  limit <word:0..65535>            - [cached] What a limit word means
+  limit lux <0.000..15000000.000>  - [cached] Word for a light
+[registers]
+  reg <reg:0..11>                  - [read] Read a register, 12 is flags and 17 is id
+  dump                             - [clears] Read registers 0 to 12, that clears the flags
+  wreg <reg:8..11> <value:0..65535> confirm - [load] Raw write, recover puts the settings back
+  config write <value:0..65535> confirm - [load] Register 10, the driver takes it over
+  intcfg write <value:0..65535> confirm - [load] Register 11, the driver takes it over
+[bus]
+  scan                             - [read] Look for devices
+  probe                            - [read] Does the chip answer with its identity?
+  probe <addr:0x08..0x77>          - [read] Does a device answer at this address?
+  id                               - [read] Read the identity
+  addr                             - [cached] Selected address and package, and the address in use
+  addr <addr:0x44..0x46>           - [cached] Select the address for init and own bind
+  package <sot|pico>               - [cached] Select the package for init and own bind
+  package use <sot|pico>           - [setting] Change it in the running driver
+  alert confirm                    - [bus] Ask who holds INT (SMBus)
+  busreset confirm                 - [bus] General call reset, then init
+  busreset apply confirm           - [bus] General call reset, then the last settings again
+  busrecover confirm               - [bus] Free a stuck bus
+[owner]
+  own                              - [cached] State of the jobs that own poll moves on
+  own bind                         - [setting] Bind to the address of addr, without clock and transfer
+  own attach                       - [setting] Check the identity and write the settings
+  own read                         - [read] Read the new sample
+  own burst                        - [read] Read the new sample and the three before it
+  own measure <range:0..12> <ctime:0..11> <power|cont> <on|off> - [setting] As measure
+  own reset confirm                - [bus] As busreset apply
+  own poll <transfers:0..255>      - [setting] Move it on with so many transfers at most
+  own unbind                       - [setting] Forget chip and settings, no transfer
+[tests]
+  stress <count:1..100000>         - [clears] Many measurements, one row for 100
+  selftest                         - [setting] All kinds of calls, INT off meanwhile
+```
 
 ## Development
 
@@ -294,23 +398,21 @@ repository wrapper. The repository pins pioarduino `55.03.311` and
 
 ```powershell
 .\scripts\pio.cmd --version
-.\scripts\pio.cmd test -e native
+.\scripts\pio.cmd test -e native -e native_console
 .\scripts\pio.cmd run -e native_core_no_arduino
 .\scripts\pio.cmd run -e esp32s3dev
 .\scripts\pio.cmd run -e esp32s2dev
 python -m unittest discover -s tools -p 'test_*.py'
 python tools/hil_opt4001_runner.py --parser-self-test
-python tools/hil_opt4001_runner.py --cli idf --group smoke --dry-run
 ```
 
 The [full checklist](docs/validation/release-checklist.md#local-checks)
 includes contract checks, version verification, packaging, a clean consumer
-and both native ESP-IDF builds. Native tests use a fake transport.
+and the native ESP-IDF builds. Native tests use a model of the chip.
 
-Live serial runs require `pyserial`. Read the
-[hardware procedure](docs/validation/hardware-validation-procedure.md)
-before using the runner. Even the smoke group scans and changes device
-state. Inspect the transcripts in `hil_logs/` before claiming hardware results.
+`tools/hil_opt4001_runner.py` and the
+[hardware procedure](docs/validation/hardware-validation-procedure.md) still use
+the commands of the old consoles.
 
 [Documentation index](docs/README.md) · [Contributing](CONTRIBUTING.md) ·
 [MIT license](LICENSE)

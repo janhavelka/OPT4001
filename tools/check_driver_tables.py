@@ -7,6 +7,7 @@
 3. Every chip function of the data sheet has its README row, and each row names
    existing calls or says why there is none.
 4. Every declared call has a definition in the class.
+5. The console of the examples uses every public call, or one that does the same.
 
 The check then breaks its own input in memory. Each fault must be found.
 """
@@ -18,7 +19,30 @@ import re
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 HEADER = "include/OPT4001/OPT4001.h"
-TEST = "test/test_basic.cpp"
+TEST = "test/test_driver/test_basic.cpp"
+CONSOLE = "examples/common/Opt4001Console.cpp"
+# Second names, overloads behind a call, and getters: the call that the console uses.
+SAME_CALLS = {
+    "adcCodesToLux": "readSample",
+    "decodeDeviceId": "readDeviceId",
+    "enableThresholdInterrupt": "enableThresholdInterruptLux",
+    "getIntDirection": "getConfig",
+    "getMode": "getConfig",
+    "getRangeFullScaleLux": "getCurrentFullScaleLux",
+    "getRangeResolutionLux": "getCurrentResolutionLux",
+    "getVerifyCrc": "getConfig",
+    "rawToAdcCodes": "readSample",
+    "rawToLux": "readSample",
+    "readConfig": "readConfiguration",
+    "readFlagsRaw": "readFlags",
+    "readIntConfig": "readIntConfiguration",
+    "readRegister": "readRegister16",
+    "state": "driverState",
+    "tryReadFreshSample": "tryReadSample",
+    "writeConfig": "writeConfiguration",
+    "writeIntConfig": "writeIntConfiguration",
+    "writeRegister": "writeRegister16",
+}
 CONSTANT_RE = re.compile(r"^static constexpr uint(?:8|16|32)_t (\w+)\s*=", re.MULTILINE)
 LIST_RE = re.compile(r"^static constexpr (?:uint(?:8|32)_t (\w+)\[\]|float (\w+)(?:\[\])?) =", re.MULTILINE)
 ROW_RE = re.compile(r'^\s*CONSTANT\((\w+), (?:0x[0-9A-F]+|\d+)U, "[^"]+"\)', re.MULTILINE)
@@ -176,14 +200,23 @@ def check_definitions(header_code: str) -> int:
     return sum(declared.values())
 
 
+def check_console(public: set[str]) -> int:
+    used = set(re.findall(r"\bdev\(\)\.(\w+)\(|\bd\.(\w+)\(", without_comments(read(CONSOLE))))
+    names = {name for pair in used for name in pair if name} & public
+    compare("public calls in the console", public, names | {
+        name for name, same in SAME_CALLS.items() if same in names})
+    return len(public)
+
+
 def check_all() -> str:
     public, header_code = public_calls()
     constants = check_constants()
     writers = check_writers(public, header_code)
     functions = check_chip_functions(public)
     definitions = check_definitions(header_code)
+    calls = check_console(public)
     return (f"{constants} constants, {writers} writing calls, {functions} chip functions, "
-            f"{definitions} definitions")
+            f"{definitions} definitions, {calls} calls in the console")
 
 
 def must_find(path: str, old: str, new: str, message: str) -> None:
@@ -229,6 +262,7 @@ def main() -> int:
         must_find(TEST, r"_ARRAY\(timeUs, ", "_ARRAY(cmd::CONVERSION_TIME_US, ", "stands twice")
         must_find(TEST, r"const uint32_t timeUs\[\] = \{[^}]*\}",
                   "const uint32_t* timeUs = cmd::CONVERSION_TIME_US", "stands twice")
+        must_find(CONSOLE, r"dev\(\)\.readAlertResponse\(", "dev().probe(", "missing ['readAlertResponse']")
     except CheckFailed as error:
         print(f"Driver table check FAILED: {error}")
         return 1

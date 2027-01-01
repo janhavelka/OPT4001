@@ -1,3 +1,6 @@
-# Keep the diagnostic conversion-poll cadence near 1 ms. Code still yields at
-# least one tick when an existing sdkconfig selects a lower tick rate.
+# 64 bytes by default, too short for one request of a program
+CONFIG_ESP_CONSOLE_USB_CDC_RX_BUF_SIZE=256
+# The console needs about 1.8 kB of stack, the driver comes on top
+CONFIG_ESP_MAIN_TASK_STACK_SIZE=6144
+# The driver asks again every millisecond while it waits for a measurement
 CONFIG_FREERTOS_HZ=1000
