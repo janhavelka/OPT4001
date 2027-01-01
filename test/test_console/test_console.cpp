@@ -2,6 +2,7 @@
 // After a wanted change: pio test -e native_console -a --write stores the new session and the new list in README.md.
 #include <unity.h>
 
+#include <cstring>
 #include <fstream>
 
 #include "../FakeOpt4001.h"
@@ -67,6 +68,11 @@ struct Bench {
     const unsigned mode = chip.reg[10] >> 4 & 3;
     return {static_cast<uint16_t>(mode == 3 ? chip.reg[10] : chip.reg[10] & 0xFFCF), chip.reg[11], chip.reg[8], chip.reg[9]};
   }
+  /// Level at INT, now.
+  bool level() {
+    chip.setTime(uint64_t{ms} * 1000);
+    return chip.intLevel();
+  }
   /// From now on: so many transfers go well, and then so many end with a timeout.
   void fail(uint32_t after, bool chipHears = false, uint32_t failures = 1) {
     bus.failFrom = bus.transfers + after;
@@ -75,10 +81,7 @@ struct Bench {
   }
 
  private:
-  static bool intLevel(int, void*) {
-    current->chip.setTime(uint64_t{current->ms} * 1000);
-    return current->chip.intLevel();
-  }
+  static bool intLevel(int, void*) { return current->level(); }
   static inline Bench* current = nullptr;
 };
 
@@ -137,8 +140,8 @@ void test_selftest_puts_everything_back_after_an_error() {
     withEveryError(setup, "selftest", [&](Bench& b, const std::string& where) {
       const auto before = b.settings();
       const std::string text = b.say("selftest");
-      // An error while the old settings are written may end well.
-      check(has(text, "selftest: OK (0)") || has(text, "selftest: I2C_TIMEOUT") || has(text, "selftest: CONFIG_UNKNOWN"), where + " hides its error", text);
+      // An error while the old settings are written may end well, but it stays visible as cleanup.
+      check(has(text, "I2C_TIMEOUT") || has(text, "selftest: CONFIG_UNKNOWN"), where + " hides its error", text);
       red += has(text, "I2C_TIMEOUT");
       check(b.settings() == before, where + " leaves other settings", text);
       check(value(text, "restored") == "yes" || has(text, "effect=none"), where + " does not say restored", text);
@@ -158,6 +161,68 @@ void test_selftest_says_when_it_cannot_put_the_settings_back() {
   checkHas(text, "cleanup=I2C_TIMEOUT");
   b.bus.failures = 0;
   checkHas(b.say("recover"), "verified=yes");
+}
+
+/// Something outside hangs at INT. The light is once dark, once between the limits that the test uses, and once too bright.
+void test_selftest_never_switches_int() {
+  const Lines setups[] = {{},
+                          {"int latch off confirm"},
+                          {"int lux 10 1000 confirm"},
+                          {"int lux 10 1000 confirm", "int latch off confirm"},
+                          {"int cfg fifo confirm"},
+                          {"int dir in"},
+                          {"int pol high confirm"},
+                          {"int pol high confirm", "int latch off confirm"},
+                          {"int pol high confirm", "int lux 10 1000 confirm"},
+                          {"int pol high confirm", "int cfg sample confirm"},
+                          {"int dir in", "int pol high confirm"}};
+  const auto run = [](Bench& b, const std::string& where) {
+    const bool before = b.level();
+    bool isQuiet = true;
+    const auto old = b.bus.beforeTransfer;
+    b.bus.beforeTransfer = [&, old](uint32_t transfer) {
+      if (old) old(transfer);
+      isQuiet = isQuiet && b.chip.intLevel() == before;
+    };
+    const std::string text = b.say("selftest");
+    b.bus.beforeTransfer = nullptr;
+    check(isQuiet, where + ": another level at INT during the test", text);
+    check(b.level() == before, where + ": another level at INT after the test", text);
+    return text;
+  };
+  for (const Lines& setup : setups) {
+    for (const double lux : {0.0, 100.0, 200.0, 500000.0}) {
+      const std::string where = (setup.empty() ? "default" : setup.front() + ", " + setup.back()) + " at " + std::to_string(lux) + " lx";
+      const auto prepare = [&](Bench& b) {
+        b.chip.light = [lux] { return lux; };
+        b.say(setup);
+      };
+      // Nobody has measured since the end, so nothing is new.
+      for (const char* line : {"sample", "try sample", "burst", "own read"}) {
+        Bench b;
+        prepare(b);
+        checkHas(run(b, where), "restored=yes", where);
+        check((b.chip.reg[12] & 15) == 0, where + " leaves flags");
+        const std::string text = b.say(line, {"own poll 9", "cancel"});
+        check(!has(text, "light: ") || has(text, "light: not read"), where + ": " + line + " shows a sample of the test", text);
+      }
+      if (lux < 200) continue;
+      Bench counter;
+      prepare(counter);
+      const uint32_t from = counter.bus.transfers;
+      counter.say("selftest");
+      for (uint32_t n = 0; n < counter.bus.transfers - from; ++n) {
+        for (const int kind : {0, 1, 2}) {  // the transfer is lost, its answer is lost, or a stop comes before it
+          Bench b;
+          prepare(b);
+          const uint32_t at = b.bus.transfers + n;
+          if (kind < 2) b.fail(n, kind == 1);
+          else b.bus.beforeTransfer = [&b, at](uint32_t transfer) { transfer == at ? b.rig.type("cancel\n") : void(); };
+          run(b, where + ", transfer " + std::to_string(n) + ", kind " + std::to_string(kind));
+        }
+      }
+    }
+  }
 }
 
 /// It would put other settings back than the ones it found.
@@ -383,6 +448,28 @@ void test_reading_jobs_stop() {
 }
 
 // ---------------------------------------------------------------- a chip that is not there
+/// The next transfer after the stop would be seconds later, and the off command may not wait for it.
+void test_a_slow_measurement_stops_at_once() {
+  for (const std::string line : {"read", "read forced", "read 5", "stress 5"}) {
+    Bench b;
+    b.say("ctime 11");
+    uint32_t transfers = b.bus.transfers, begin = b.ms;
+    checkHas(b.say(line, {"cancel"}), "CANCELLED (-)", line);
+    check(b.bus.transfers == transfers + 1, line + " goes on after cancel");
+    check(b.ms - begin < 300, line + " ends late");
+    checkHas(b.say("read"), "light: 99.99", line);
+
+    transfers = b.bus.transfers;
+    begin = b.ms;
+    bool isOff = false;
+    b.bus.beforeTransfer = [&](uint32_t transfer) {
+      if (transfer == transfers + 2) isOff = !(b.chip.reg[11] & 0x10);
+    };
+    checkHas(b.say(line, {"int dir in"}), "stopped by int dir", line);
+    check(isOff && b.ms - begin < 300, line + ": INT goes off late");
+  }
+}
+
 void test_without_a_chip_every_command_ends_and_none_invents_a_value() {
   for (const Row& row : table()) {
     Bench b([](Bench& x) { x.chip.isDead = true; });
@@ -431,7 +518,7 @@ void test_overload_and_saturation_stand_beside_the_light() {
   b.chip.light = [] { return 5000.0; };
   for (const char* line : {"read", "read 2"}) {
     const std::string text = b.say(line);
-    checkHas(text, "458.751563 lx", line);
+    checkHas(text, "458.748500 lx", line);
     checkHas(text, "saturated: yes", line);
     checkHas(text, "overload: yes", line);
   }
@@ -439,6 +526,64 @@ void test_overload_and_saturation_stand_beside_the_light() {
   b.chip.light = [] { return 50.0; };
   const std::string text = b.say("read");
   checkHas(text, "saturated: no\n  overload: no");
+}
+
+/// A short measurement fills the low bits with zeros, so the full value is not always 0xFFFFF.
+void test_saturation_is_seen_with_every_conversion_time() {
+  for (int time = 0; time <= 11; ++time) {
+    Bench b;
+    b.say(Lines{"ctime " + std::to_string(time), "range 0"});
+    b.chip.light = [] { return 5000.0; };
+    checkHas(b.say("read"), "saturated: yes", std::to_string(time));
+    b.chip.light = [] { return 450.0; };
+    checkHas(b.say("read"), "saturated: no", std::to_string(time));
+  }
+}
+
+/// The ranges 9 to 15 do not exist. The check sum is right, the driver stores the sample with an error.
+void test_a_sample_without_a_range_has_no_light() {
+  for (unsigned e = 9; e <= 15; ++e) {
+    for (const char* line : {"sample", "value lux", "value milli", "value micro", "try sample", "try lux", "latest", "slot 0", "burst", "read"}) {
+      Bench b;
+      b.say("start");
+      b.rig.wait(MEASURED_MS);
+      const auto spoil = [&b, e] {
+        b.chip.reg[0] = static_cast<uint16_t>(e << 12 | (b.chip.reg[0] & 0x0FFF));
+        b.chip.reg[1] = static_cast<uint16_t>((b.chip.reg[1] & 0xFFF0) | FakeOpt4001::checkSum(e, (b.chip.reg[0] & 0x0FFFu) << 8 | b.chip.reg[1] >> 8, b.chip.reg[1] >> 4 & 15));
+      };
+      b.bus.beforeTransfer = [&](uint32_t) { spoil(); };
+      const Lines texts = {b.say(line), b.say("last"), b.say("last burst")};
+      checkHas(texts[0], ": CRC_ERROR", line);
+      for (const std::string& text : texts) check(!has(text, "light: ") || (has(text, "light: not read") && !has(text, " lx")), std::string(line) + " invents a light", text);
+      if (!has(line, "burst")) checkHas(texts[1], "last: CRC_ERROR", line);
+      check(!has(line, "burst") || has(texts[2], "last burst: CRC_ERROR"), line, texts[2]);
+    }
+  }
+}
+
+/// Neither own bind nor own attach gives the driver a clock.
+void test_reading_works_without_a_clock() {
+  Bench b;
+  b.say("own bind");
+  b.say("own attach", Lines(9, "own poll 9"));
+  checkHas(b.say("own"), "clock: no");
+  checkHas(b.say("read"), "light: 99.998500 lx");
+  checkHas(b.say("stress 3"), "ok=3, failed=0");
+}
+
+/// tick() has no result of its own.
+void test_try_shows_the_error_of_its_turn() {
+  for (const char* line : {"try sample", "try lux"}) {
+    Bench b;
+    b.say("start");
+    b.rig.wait(MEASURED_MS);
+    b.fail(0);
+    const std::string text = b.say(line);
+    checkHas(text, "try: I2C_TIMEOUT", line);
+    checkHas(text, "new: not read", line);
+    b.rig.wait(MEASURED_MS);
+    checkHas(b.say(line), "new: yes", line);
+  }
 }
 
 void test_config_shows_the_chip_and_settings_the_driver() {
@@ -480,6 +625,7 @@ void test_each_int_command_changes_only_what_it_names() {
                {"int default confirm", 8, 0xFFFF}};
   for (const Lines& setup : SETUPS) {
     for (const auto& c : CASES) {
+      if (&setup == SETUPS && !std::strcmp(c.line, "int dir in")) continue;  // active high, see test_int_dir_in_holds_an_active_high_line_low
       Bench b;
       b.say(setup);
       const auto before = b.settings();
@@ -502,6 +648,15 @@ void test_a_wrong_read_back_is_told() {
     checkHas(text, "READBACK_MISMATCH (-)", line);
     checkHas(text, "effect=changed, verified=no", line);
   }
+  for (const char* line : {"own attach", "own measure 3 2 power on", "own reset confirm"}) {
+    Bench b;
+    if (has(line, "attach")) b.say("own bind");
+    b.chip.readXor[10] = 0x0400;
+    checkHas(b.say(line, Lines(9, "own poll 9")), "READBACK_MISMATCH (-)", line);
+  }
+  Bench once;  // a single measurement is no continuous one
+  once.chip.readXor[10] = 0x0020;
+  checkHas(once.say("config write 0x3218 confirm"), "READBACK_MISMATCH (-)");
   Bench unbound;
   unbound.say("own unbind");
   unbound.chip.readXor[11] = 0x1000;
@@ -532,14 +687,40 @@ void test_probe_and_config_change_nothing() {
   checkHas(b.say("status"), "settings may differ: no");
 }
 
-void test_reading_flags_says_that_it_clears() {
-  for (const char* line : {"flags", "dump"}) {
-    Bench b;
-    b.say("mode cont");
-    b.rig.wait(MEASURED_MS);
-    checkHas(b.say(line), "effect=changed", line);
-    check((b.chip.reg[12] & 7) == 0, std::string(line) + " leaves the flags");
+/// Many calls of the driver look at FLAGS, but only as long as it has not seen a sample. That clears them, and lets INT go.
+void test_every_read_of_the_flags_is_told() {
+  size_t told = 0;
+  for (const Lines& before : {Lines{"mode cont"}, Lines{"mode cont", "i2c-burst off"}, Lines{"start"}, Lines{"int on limits 10 50 confirm", "mode cont"}}) {
+    for (const Row& row : table()) {
+      if (row.cls == Class::Cached || row.cls >= Class::Setting) continue;
+      const std::string line = lineOf(row);
+      if (has(line, "read 10") || has(line, "stress")) continue;  // as read
+      const auto run = [&](uint32_t failAt, std::string& text) {
+        Bench b;
+        b.say(before);
+        b.rig.wait(MEASURED_MS);
+        const uint32_t reads = b.chip.flagReads, from = b.bus.transfers;
+        if (failAt != ~0u) b.fail(failAt, true);
+        text = b.say(line, {"own poll 9", "own poll 9", "cancel"});
+        if (b.chip.flagReads != reads) {
+          check(!has(text, ", effect=none"), before.back() + ", " + line + " does not tell that it has read the flags", text);
+          ++told;
+        }
+        return b.bus.transfers - from;
+      };
+      std::string text;
+      for (uint32_t n = run(~0u, text); n-- > 0;) (void)run(n, text);
+    }
   }
+  check(told > 50, "too few reads of the flags");
+  Bench b;
+  b.say("mode cont");
+  b.rig.wait(MEASURED_MS);
+  checkHas(b.say("sample"), "sample: OK (0), detail=0, effect=changed");
+  b.rig.wait(MEASURED_MS);
+  checkHas(b.say("sample"), "sample: OK (0), detail=0, effect=none");  // now it knows the counter
+  b.fail(0, true);
+  checkHas(b.say("flags"), "flags: I2C_TIMEOUT (14), detail=263, effect=unknown");
 }
 
 // ---------------------------------------------------------------- bus and INT
@@ -583,10 +764,104 @@ void test_a_wrong_word_never_resets_the_bus() {
 
 void test_int_dir_in_never_asks_and_ends_a_job() {
   Bench b;
-  const std::string text = b.say("stress 5000", {"int dir in"});
-  checkHas(text, "stopped by int dir");
-  checkHas(text, "int dir: OK (0), detail=0, effect=changed, verified=yes");
-  check((b.chip.reg[11] & 0x10) == 0, "INT is still an output");
+  for (const std::string job : {"stress 5000", "selftest", "own measure 12 8 cont off", "own reset confirm"}) {
+    b.say("init");
+    const std::string text = b.say(job, {"int dir in"});
+    checkHas(text, "stopped by int dir", job);
+    checkHas(text, "int dir: OK (0), detail=0, effect=changed, verified=yes, int_line=released", job);
+    check((b.chip.reg[11] & 0x10) == 0, "INT is still an output after " + job);
+  }
+}
+
+/// Between them are writes that keep INT on. And a second write would come too late if the first one is not for INT.
+void test_int_dir_in_switches_off_first() {
+  for (const Lines& before : {Lines{"int on limits 10 50 confirm", "start"}, Lines{"mode cont"}, Lines{"int on fifo confirm"}}) {
+    Bench b;
+    b.say(before);
+    b.rig.wait(MEASURED_MS);
+    const uint32_t first = b.bus.transfers;
+    bool isOff = false;
+    b.bus.beforeTransfer = [&](uint32_t transfer) {
+      if (transfer == first + 1) isOff = !(b.chip.reg[11] & 0x10);
+    };
+    const std::string text = b.say("int dir in");
+    check(isOff, "int dir in has written something else first after " + before.back(), text);
+    checkHas(text, "int_line=released", before.back());
+  }
+}
+
+/// INT is an open drain output. If active is high, letting go would switch the load on.
+void test_int_dir_in_holds_an_active_high_line_low() {
+  for (const Lines& before : {Lines{"int on limits 10 50 confirm", "int pol high confirm"}, Lines{"int on limits 10 50 confirm", "int pol high confirm", "int latch off confirm"}, Lines{"int cfg sample confirm", "int pol high confirm"},
+                              Lines{"int pol high confirm", "intcfg write 0x8001 confirm"}}) {
+    for (const Lines& state : {Lines{}, Lines{"mode cont"}, Lines{"end"}, Lines{"own unbind"}, Lines{"own bind"}}) {
+      const std::string where = before.back() + (state.empty() ? "" : ", " + state.back());
+      Bench b;
+      b.say(before);
+      b.say("start");
+      b.rig.wait(MEASURED_MS);
+      b.say(state);
+      const unsigned burst = b.chip.reg[11] & 1;
+      const std::string text = b.say("int dir in");
+      check(!b.level(), where + ": the pull-up makes INT active", text);
+      checkHas(text, "effect=changed, verified=yes, int_line=held_low", where);
+      check((b.chip.reg[11] & 1) == burst, where + " changes the burst bit");
+      if (state.size() && state[0] != "mode cont") continue;
+      b.say("start");
+      b.rig.wait(2 * MEASURED_MS);
+      check(!b.level(), where + ": the light makes INT active again");
+      checkHas(b.say("status"), "settings may differ: no", where);
+    }
+  }
+  Bench raw;  // the driver knows nothing of it
+  checkHas(raw.say(Lines{"wreg 10 0x320C confirm", "int dir in"}), "int_line=held_low");
+  check(!raw.level(), "after a raw write the pull-up makes INT active");
+}
+
+/// A latched alert stays in the chip. The next output would show it without "confirm".
+void test_no_old_alert_comes_back_after_int_dir_in() {
+  for (const Lines& before : {Lines{}, Lines{"end"}, Lines{"own unbind"}, Lines{"own bind"}, Lines{"invalidate"}}) {
+    const auto prepare = [&](Bench& b) {
+      b.say(Lines{"int on limits 10 50 confirm", "start"});
+      b.rig.wait(MEASURED_MS);
+      check(!b.level(), "no alert");
+      b.say(before);
+      checkHas(b.say("int dir in"), "verified=yes");
+      check(b.level(), "INT stays active");
+    };
+    for (const Lines& next : {Lines{"init"}, Lines{"own bind", "own attach"}, Lines{"own attach"}}) {
+      Bench b;
+      prepare(b);
+      for (const std::string& line : next) {
+        const std::string text = b.say(line, Lines(has(line, "attach") ? 9 : 0, "own poll 9"));
+        if (next.size() == 1 && line == "own attach") check(!(b.chip.reg[11] & 0x10), "own attach makes INT an output again", text);
+        check(b.level(), line + " shows the old alert", text);
+      }
+    }
+    Bench old;
+    prepare(old);
+    Bench restarted([&](Bench& b) { b.chip = old.chip; });  // only the ESP32
+    checkHas(restarted.startText, "init: OK (0)");
+    check(restarted.level(), "a restart shows the old alert");
+  }
+}
+
+/// Without the driver it asks for the identity first.
+void test_int_dir_in_writes_nothing_to_another_chip() {
+  for (const Lines& before : {Lines{"own unbind"}, Lines{"own bind"}, Lines{"end"}}) {
+    for (const uint8_t address : {0x45, 0x44}) {  // 0x44: it stands there, and the OPT4001 is gone
+      Bench b;
+      b.say(before);
+      b.chip.identity = 0x1234;
+      b.chip.address = address;
+      if (address == 0x44) b.say(Lines{"addr 0x44", "init", "scan"});
+      const uint32_t writes = b.chip.writes;
+      const std::string text = b.say("int dir in");
+      check(b.chip.writes == writes, before.back() + ": int dir in writes to another chip", text);
+      checkHas(text, address == 0x45 ? "int dir: DEVICE_ID_MISMATCH" : "int dir: I2C_ERROR");
+      checkHas(text, "effect=none");
+    }
+  }
 }
 
 /// The runner ends a load with it. The driver refuses a setting while it is not started.
@@ -609,7 +884,7 @@ void test_alert_tells_who_holds_int() {
   Bench b;
   b.say("int on limits 10 50 confirm");
   checkHas(b.say("int"), "INT is active: no");
-  checkHas(b.say("alert confirm"), "alert: I2C_ERROR");
+  checkHas(b.say("alert confirm"), "alert: I2C_ERROR (3), detail=-1, effect=none");  // nobody holds INT
   for (const bool isHigh : {true, false}) {
     b.chip.light = [isHigh] { return isHigh ? 100.0 : 5.0; };
     checkHas(b.say("start"), "start: OK (0)");
@@ -620,6 +895,10 @@ void test_alert_tells_who_holds_int() {
     checkHas(b.say("sample"), "sample: OK (0)");
     checkHas(b.say("flags"), isHigh ? "above_high: yes\n  below_low: no" : "above_high: no\n  below_low: yes");
   }
+  b.say("start");
+  b.rig.wait(MEASURED_MS);
+  b.fail(0, true);
+  checkHas(b.say("alert confirm"), "alert: I2C_TIMEOUT (14), detail=263, effect=unknown");
 }
 
 void test_int_says_when_it_has_no_wire() {
@@ -674,6 +953,7 @@ int main(int argc, char** argv) {
   RUN_TEST(test_the_console_takes_the_commands_of_the_documents);
   RUN_TEST(test_selftest_puts_everything_back_after_an_error);
   RUN_TEST(test_selftest_says_when_it_cannot_put_the_settings_back);
+  RUN_TEST(test_selftest_never_switches_int);
   RUN_TEST(test_selftest_wants_known_settings);
   RUN_TEST(test_selftest_writes_nothing_to_another_chip);
   RUN_TEST(test_selftest_sees_a_wrong_check_sum);
@@ -687,23 +967,32 @@ int main(int argc, char** argv) {
   RUN_TEST(test_reading_goes_on_after_an_error);
   RUN_TEST(test_reading_never_changes_the_settings);
   RUN_TEST(test_reading_jobs_stop);
+  RUN_TEST(test_a_slow_measurement_stops_at_once);
   RUN_TEST(test_without_a_chip_every_command_ends_and_none_invents_a_value);
   RUN_TEST(test_a_stuck_bus_is_told_at_the_start);
   RUN_TEST(test_another_chip_at_the_address_is_told_at_the_start);
   RUN_TEST(test_a_restart_of_the_chip_is_visible_and_recover_repairs_it);
   RUN_TEST(test_overload_and_saturation_stand_beside_the_light);
+  RUN_TEST(test_saturation_is_seen_with_every_conversion_time);
+  RUN_TEST(test_a_sample_without_a_range_has_no_light);
+  RUN_TEST(test_reading_works_without_a_clock);
+  RUN_TEST(test_try_shows_the_error_of_its_turn);
   RUN_TEST(test_config_shows_the_chip_and_settings_the_driver);
   RUN_TEST(test_looking_never_changes_what_recover_writes);
   RUN_TEST(test_each_int_command_changes_only_what_it_names);
   RUN_TEST(test_a_wrong_read_back_is_told);
   RUN_TEST(test_probe_works_in_every_state);
   RUN_TEST(test_probe_and_config_change_nothing);
-  RUN_TEST(test_reading_flags_says_that_it_clears);
+  RUN_TEST(test_every_read_of_the_flags_is_told);
   RUN_TEST(test_addr_and_package_change_only_the_next_init);
   RUN_TEST(test_what_switches_something_asks_first);
   RUN_TEST(test_a_wrong_word_never_resets_the_bus);
   RUN_TEST(test_int_dir_in_never_asks_and_ends_a_job);
   RUN_TEST(test_int_dir_in_works_in_every_state);
+  RUN_TEST(test_int_dir_in_switches_off_first);
+  RUN_TEST(test_int_dir_in_holds_an_active_high_line_low);
+  RUN_TEST(test_no_old_alert_comes_back_after_int_dir_in);
+  RUN_TEST(test_int_dir_in_writes_nothing_to_another_chip);
   RUN_TEST(test_alert_tells_who_holds_int);
   RUN_TEST(test_int_says_when_it_has_no_wire);
   RUN_TEST(test_the_board_chooses_the_address_of_the_start);

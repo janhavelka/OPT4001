@@ -38,7 +38,8 @@ do not represent published releases.
   `latest`, `value`, `probe <addr>`, `last burst`, `package use`, `alert`,
   `busrecover`, `invalidate`, `int on` and `limit`. `cancel` stops every command that
   runs.
-- The build define `OPT4001_INT_PIN` of the examples, for a wire at INT.
+- The build define `OPT4001_INT_PIN` of the examples, for a wire at INT. A number that
+  is no GPIO of the ESP32 ends the build.
 
 ### Changed
 
@@ -101,6 +102,7 @@ do not represent published releases.
   | `int` | On Arduino register 11 and the limits | Is INT active? |
   | `int th <low> <high>` | Limits in lx and INT as output | Only the limits, as words. `int lux` takes lx, `int on limits` also switches INT on |
   | `int cfg <f>` | `threshold`, `conv`, `fifo`, a number on ESP-IDF | `limits`, `sample`, `fifo` |
+  | `int dir in` | Only the direction | Also clears the flags, and with `int pol high` INT holds the line low |
   | `int pol`, `int latch`, `int dir` | Numbers on ESP-IDF | `low` and `high`, `on` and `off`, `in` and `out` |
   | `measure <r> ...` | `auto` and a missing last argument | 12 is automatic, all four arguments |
   | `reg <r>` | Any register, also 12 | 0 to 11. 12 is `flags`, because a read clears it, and 17 is `id` |
@@ -119,6 +121,7 @@ do not represent published releases.
   | `lux`, `mlux`, `ulux` | `value lux`, `value milli`, `value micro`, `start` first too |
   | `read force`, `readblocking`, `start force` | `read forced`, `read`, `start forced` |
   | `tryread`, `trylux`, `raw` | `try sample`, `try lux`, `latest` |
+  | `rreg`, `flags_raw` | `reg`, `flags` |
   | `poll`, `drdy` | `ready` |
   | `sampleage`, `snapshot`, `identify`, `scale` | `last`, `settings`, `id`, `timing` |
   | `state`, `online` | `health` or `status` |
@@ -139,7 +142,8 @@ do not represent published releases.
   5.5.5 and 6.1, each for ESP32-S3 and ESP32-S2.
 - `GIT_COMMIT` of a PlatformIO build has all 40 digits instead of a short number, so
   the hardware test runner can compare it with its checkout. `GIT_STATUS` is
-  `unknown` instead of `clean` if Git cannot tell the state. `VERSION_FULL` shows both.
+  `unknown` instead of `clean` if Git cannot tell the state. Both are `unknown` if the
+  library is only a folder in another repository. `VERSION_FULL` shows both.
 - `library.json` supplies version metadata for the committed version header,
   ESP-IDF component, Doxygen and security support table.
 - Driver snapshots now use the cached sample and readiness flag directly.

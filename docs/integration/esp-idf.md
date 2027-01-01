@@ -3,7 +3,9 @@
 The repository root is an ESP-IDF component. The [manifest](../../idf_component.yml)
 requires ESP-IDF 5.5.5 or later and lists ESP32-S2 and ESP32-S3. CI builds the
 diagnostic console in `examples/esp_idf/basic` for both targets, with 5.5.5 and
-with 6.1. The sources of the library contain no version switch.
+with 6.1. The sources of the library contain no version switch. Only
+`examples/esp_idf/basic/main/CMakeLists.txt` asks for the version, because the USB
+console of the ESP32-S2 is a component of its own in ESP-IDF 6.
 
 ## Boundary
 
@@ -34,7 +36,8 @@ not re-enter the same instance.
 
 ESP-IDF identifies local components by their directory name. Keep the checkout
 directory named `OPT4001`, matching the example's `REQUIRES OPT4001`; rename a
-GitHub ZIP extraction such as `OPT4001-main` before building the example.
+GitHub ZIP extraction such as `OPT4001-main` before building the example. The
+example names every component that it uses, and its include folders are private.
 
 The example already includes the repository root. For a separate application
 beside the checkout, add the following before including `project.cmake` in
@@ -51,7 +54,7 @@ driver only consumes the configured callbacks.
 
 The example uses no INT pin by default. With `OPT4001_INT_PIN` in
 `examples/common/BoardConfig.h` it configures that GPIO as an input with an
-internal pull-up. Connect the required external pull-up as well (10 kOhm typical);
+internal pull-up. A number that is no GPIO of the target ends the build. Connect the required external pull-up as well (10 kOhm typical);
 the internal pull-up does not replace it. PicoStar has no INT pin.
 
 `sdkconfig.defaults` sets `CONFIG_FREERTOS_HZ=1000`. An existing `sdkconfig` takes

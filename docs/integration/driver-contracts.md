@@ -59,7 +59,8 @@ One difference ends the trust in all settings. Then:
 
 The comparison covers the words 0x08 to 0x0B of every typed and raw register
 read. A running one-shot is no difference. After a raw write or a failed write
-the settings are dirty already, and nothing is compared. The readback itself
+the settings are dirty already, and nothing is compared. So until the next full
+apply a dark sample cannot be told from a restarted sensor. The readback itself
 returns `OK` with the value of the sensor. These calls read such a word without
 being asked for it:
 

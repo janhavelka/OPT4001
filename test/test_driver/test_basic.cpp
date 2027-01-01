@@ -4310,6 +4310,26 @@ void test_successful_raw_config_write_marks_hardware_config_dirty() {
   assertHardwareConfigDirty(dev, false);
 }
 
+void test_short_names_do_the_same_as_the_long_ones() {
+  FakeBus bus;
+  OPT4001::OPT4001 dev;
+  TEST_ASSERT_TRUE(dev.begin(makeConfig(bus)).ok());
+
+  uint16_t value = 0;
+  TEST_ASSERT_TRUE(dev.writeConfig(0x3209).ok());
+  TEST_ASSERT_TRUE(dev.readConfig(value).ok());
+  TEST_ASSERT_EQUAL_HEX16(0x3209, value);
+  TEST_ASSERT_TRUE(dev.writeIntConfig(0x8001).ok());
+  TEST_ASSERT_TRUE(dev.readIntConfig(value).ok());
+  TEST_ASSERT_EQUAL_HEX16(0x8001, value);
+  assertHardwareConfigDirty(dev, false);
+
+  TEST_ASSERT_TRUE(dev.writeRegister(cmd::REG_THRESHOLD_L, 0x1234).ok());
+  TEST_ASSERT_TRUE(dev.readRegister(cmd::REG_THRESHOLD_L, value).ok());
+  TEST_ASSERT_EQUAL_HEX16(0x1234, value);
+  assertHardwareConfigDirty(dev, true);
+}
+
 void test_raw_register_access_rejects_invalid_bounds_without_bus_io() {
   FakeBus bus;
   OPT4001::OPT4001 dev;
@@ -7846,6 +7866,7 @@ int main() {
   RUN_TEST(test_picostar_rejects_int_output_presets_without_bus_io);
   RUN_TEST(test_cached_configuration_rolls_back_after_i2c_failure);
   RUN_TEST(test_successful_raw_config_write_marks_hardware_config_dirty);
+  RUN_TEST(test_short_names_do_the_same_as_the_long_ones);
   RUN_TEST(test_raw_register_access_rejects_invalid_bounds_without_bus_io);
   RUN_TEST(test_raw_register_access_before_begin_is_guarded_without_bus_io);
   RUN_TEST(test_raw_register_access_after_failed_begin_is_guarded_without_bus_io);

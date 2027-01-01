@@ -46,7 +46,8 @@ with one verdict.
 ### What to wire
 
 One OPT4001 at SDA GPIO 8 and SCL GPIO 9 with pull-ups, supply and ground. The run
-changes what INT does, so nothing may hang on INT that must not switch.
+changes what INT does. If something hangs on INT that must not switch, leave `load` out
+of the bench file, then INT never gets active. But it then tests no limits and no level.
 
 - **Light.** Put the sensor in steady light between 100 and 250 lx. That is inside
   of range 0 of both packages, so every range can show it. Use daylight without
@@ -75,7 +76,7 @@ each chip, and change:
 | `probe` | The address that the ADDR pin selects |
 | `supply_mv`, `wiring` | What you measured and connected |
 | `other_devices` | Every other device on the bus as `{"addr": "0x44", "name": "second OPT4001", "general_call_ok": true}` |
-| `allowed_classes` | Leave `bus` out if a device must not see a general call reset, and `load` if INT is connected to something that must not switch |
+| `allowed_classes` | Leave `bus` out if a device must not see a general call reset, and `load` if something at INT must not switch |
 | `load` | What is connected to INT, and for how many seconds it may be on |
 | `ranges` | `ulx`: the lowest and the highest light in microlux, see below |
 | `operator` | Your initials |
@@ -104,11 +105,15 @@ python tools/run_opt4001_hil.py --bench <BENCH_FILE> --port <PORT> --framework a
 python tools/run_opt4001_hil.py --bench <BENCH_FILE> --port <PORT> --framework arduino --full --plan cover
 ```
 
+The run wants known settings, `int pol low` and an INT that is not active. If somebody has
+worked with the console, type `int dir in`, `powerdown`, `flags clear` and `init` first.
+
 The first line opens nothing and lists every command. The second one needs nobody and
 takes some minutes. In the third one a person covers the sensor when the runner asks,
 and the runner compares the light before, under the cover and after it.
 `--framework esp-idf` is for the ESP-IDF example. Without `--full` or an `--allow` option
-the runner only reads. `--soak-cycles <N>` or `--soak-seconds <S>` makes the soak case at
+the runner only reads, and `--plan cover` is BLOCKED because its questions need
+`--allow-setting`. `--soak-cycles <N>` or `--soak-seconds <S>` makes the soak case at
 the end longer, up to 7 days. `--help` lists all options.
 
 | Verdict | Exit code | Meaning |
@@ -167,7 +172,8 @@ the bus trace. An unchanged, valid counter must not be delivered twice as fresh.
 INT level can prompt a counter check but cannot prove freshness.
 
 To test power-down retention, return to `mode power` so each read triggers one
-conversion. Issue `read 2`. Confirm in the trace that both reads checked
+conversion. Issue `start` and after 200 ms `sample`, and both once more. Do not use
+`read`, it also reads FLAGS. Confirm in the trace that both samples checked
 CONFIGURATION until its mode bits 5:4 were zero and returned different counters. Send
 `powerdown` and exclude an intervening conversion or trigger in the trace. Use `flags` once
 to capture the ready bit, then `try sample` immediately and again after 100 ms. Record
@@ -178,7 +184,7 @@ FLAGS read clears the evidence.
 ## FIFO / Burst
 
 The runner compares the counters of four stored samples with and without burst
-transfers. For the timing run `measure 12 8 cont on` and `i2c-burst on`. Allow at least four
+transfers, and each of them with `slot 1` to `slot 3`. For the timing run `measure 12 8 cont on` and `i2c-burst on`. Allow at least four
 completed conversions before issuing `burst`. Expect the counters to step back by one
 modulo 16 from newest to oldest. `slot 0` through `slot 3` read one sample each and can
 span different conversions, and `slot 0` may report `MEASUREMENT_NOT_READY` immediately
@@ -188,14 +194,17 @@ FIFO-full timing.
 ## INT / Threshold Validation
 
 Use SOT-5X3 with a pull-up and a logic analyzer or timestamped GPIO capture. PicoStar has
-no INT pin. With a wire at INT the runner compares the level at rest and with an alert, in
-both polarities. Pulses and a light that crosses the limits need this:
+no INT pin. With a wire at INT the runner compares the level at rest, with an alert and
+after `int dir in`, in both polarities. In continuous mode it counts measurements with
+`int faults 4`: three do not set the flag, the fourth one does. Pulses, a light that
+crosses the limits, the other fault counts and INT with `int latch off` need this:
 
 1. Run `measure 12 8 cont on`, `int latch on confirm`, `int faults 1 confirm` and
    `int pol low confirm`.
 2. Run `int on limits 1 1000 confirm`. Vary the illumination through both thresholds.
    Capture the INT line and `int` before issuing `flags`. Record the latched and cleared
-   states. Repeat for other fault counts and polarity.
+   states. Repeat with `int latch off confirm`, where INT keeps its state between the
+   limits, and with other fault counts and polarity.
 3. Issue `int on sample confirm` and capture several conversion pulses. Then issue
    `int on fifo confirm` and check for a pulse every four conversions. A single `int`
    cannot establish pulse timing.

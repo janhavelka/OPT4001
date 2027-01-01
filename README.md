@@ -308,13 +308,13 @@ checksum. The native test compares this list with the console.
   read <count:1..10000>            - [clears] New measurements, one row for each
   start                            - [read] Start one measurement and do not wait (mode power)
   start forced                     - [read] The same, the range is searched from the start
-  ready                            - [read] Has a measurement ended? sample then finds out if it is new
-  sample                           - [read] Read it when it is ready
-  value <lux|milli|micro>          - [read] The same, only the light in this unit
-  try <sample|lux>                 - [read] One turn of a loop that never waits
+  ready                            - [clears] Has a measurement ended? sample then finds out if it is new
+  sample                           - [clears] Read it when it is ready
+  value <lux|milli|micro>          - [clears] The same, only the light in this unit
+  try <sample|lux>                 - [clears] One turn of a loop. init and recover make an old sample new again
   latest                           - [read] Read the result registers, ready or not
-  slot <slot:0..3>                 - [read] 0: as sample, 1 to 3: one of the stored samples
-  burst                            - [read] The new sample and the three before it
+  slot <slot:0..3>                 - [clears] 0: as sample, 1 to 3: one of the stored samples
+  burst                            - [clears] The new sample and the three before it
   last                             - [cached] The sample that was read last, and its age
   last burst                       - [cached] The four samples of the last burst
   flags                            - [clears] Read the flags, that clears them
@@ -341,7 +341,7 @@ checksum. The native test compares this list with the console.
   health                           - [cached] Counters and last errors of the driver
 [int-pin]
   int                              - [cached] Is INT active? Needs the pin of the board
-  int dir in                       - [setting] INT lets go, a low pulse then starts a measurement
+  int dir in                       - [setting] INT lets go, with int pol high it is held low. Clears the flags
   int dir out confirm              - [load] The chip drives INT
   int cfg <limits|sample|fifo> confirm - [load] What INT shows: limits, each or 4 samples
   int pol <low|high> confirm       - [load] Active level of INT
@@ -379,15 +379,15 @@ checksum. The native test compares this list with the console.
   own                              - [cached] State of the jobs that own poll moves on
   own bind                         - [setting] Bind to the address of addr, without clock and transfer
   own attach                       - [setting] Check the identity and write the settings
-  own read                         - [read] Read the new sample
-  own burst                        - [read] Read the new sample and the three before it
+  own read                         - [clears] Read the new sample
+  own burst                        - [clears] Read the new sample and the three before it
   own measure <range:0..12> <ctime:0..11> <power|cont> <on|off> - [setting] As measure
   own reset confirm                - [bus] As busreset apply
   own poll <transfers:0..255>      - [setting] Move it on with so many transfers at most
   own unbind                       - [setting] Forget chip and settings, no transfer
 [tests]
   stress <count:1..100000>         - [clears] Many measurements, one row for 100
-  selftest                         - [setting] All kinds of calls, INT off meanwhile
+  selftest                         - [setting] All kinds of calls. INT is off meanwhile, the flags are clear then
 ```
 
 ## Development

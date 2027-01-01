@@ -1,5 +1,6 @@
 #include "Opt4001Console.h"
 
+#include <cmath>
 #include <iterator>
 
 #include "Opt4001Bus.h"
@@ -80,11 +81,12 @@ Result compared() {
   if (found.low != wanted.low) return different(found.low);
   return found.high != wanted.high ? different(found.high) : Result{};
 }
-Result verified(Call& c, const Status& written) {
-  const Result r = written.ok() ? compared() : answer(written);
+Result verified(Call& c, Result r) {
+  if (r.ok()) r = compared();
   c.verified(r.ok());
   return r;
 }
+Result verified(Call& c, const Status& written) { return verified(c, answer(written)); }
 
 /// 0.000001 lx for each step of the result, tenths of it in the numerator.
 uint64_t microLux(uint64_t codes) {
@@ -158,8 +160,8 @@ Result settings(Call& c) {
   c.value("int_level", all.gpioRead == nullptr ? "none" : all.gpioRead(all.intPin, all.gpioUser) ? "high" : "low");
   return {};
 }
-/// A float of the driver in steps of the last place.
-int64_t steps(float value, double perUnit) { return static_cast<int64_t>(static_cast<double>(value) * perUnit + 0.5); }
+/// A float of the driver in steps of the last place. Without a light it is not finite, and then the result of its row is an error.
+int64_t steps(float value, double perUnit) { return std::isfinite(value) ? static_cast<int64_t>(static_cast<double>(value) * perUnit + 0.5) : 0; }
 Result timing(Call& c) {
   opt::OPT4001& d = dev();
   c.value("conversion_us", d.getConversionTimeUs(), named("conversion", 3, "ms"));
@@ -207,20 +209,21 @@ Result readDirect(uint8_t address, uint8_t reg, uint16_t& word) {
   word = static_cast<uint16_t>(rx[0] << 8 | rx[1]);
   return r;
 }
+Result checked(const Result& r, uint16_t id) { return r.ok() && id != cmd::DEVICE_ID_RESET ? wrong("DEVICE_ID_MISMATCH", "This is no OPT4001", id) : r; }
 Result showIdentity(Call& c) {
   opt::DeviceIdInfo id;
   const Result r = answer(dev().readDeviceId(id));
   if (r.ok()) c.hexValue("id", id.raw, 4, named("identity"));
   c.value("match", r, yesNo(id.matchesExpected));
-  return !r.ok() || id.matchesExpected ? r : wrong("DEVICE_ID_MISMATCH", "This is no OPT4001", id.raw);
+  return checked(r, id.raw);
 }
 /// Works in every state, because the test runner looks with it before it puts settings back. Without the driver it asks the last chip.
 Result probe(Call& c) {
   const bool isStarted = dev().isInitialized();
   const uint8_t address = isStarted ? dev().getConfig().i2cAddress : app->answered;
   uint16_t id = cmd::DEVICE_ID_RESET;
-  Result r = isStarted ? answer(dev().probe()) : readDirect(address, cmd::REG_DEVICE_ID, id);
-  if (r.ok() && id != cmd::DEVICE_ID_RESET) r = wrong("DEVICE_ID_MISMATCH", "This is no OPT4001", id);
+  const Result read = isStarted ? answer(dev().probe()) : readDirect(address, cmd::REG_DEVICE_ID, id);
+  const Result r = checked(read, id);
   if (r.ok()) c.hexValue("addr", address, 2, named("OPT4001 at"));
   return r;
 }
@@ -236,7 +239,6 @@ Result alert(Call& c) {
   if (!r.ok()) return r;
   c.hexValue("addr", who.address, 2);
   c.value("side", who.aboveHighThreshold ? "high" : "low");
-  c.effect(Effect::Changed);  // a read that lets INT go
   return r;
 }
 /// Every OPT4001 on the bus has its reset values then, and the driver of this one waits for init.
@@ -266,32 +268,58 @@ Result busRecover(Call& c) {
 /// The chip may abort a conversion and take it again in another range, so more than one.
 uint32_t waitMs() { return 2 * dev().getOneShotBudgetMs(Mode::ONE_SHOT_FORCED_AUTO) + 500; }
 
-bool isSaturated(const opt::Sample& s) { return s.mantissa == 0xFFFFF; }
-void showSample(Call& c, const Result& r, const opt::Sample& s) {
+/// A measurement shorter than 800 ms has fewer bits and ends with zeros.
+bool isSaturated(const opt::Sample& s) { return s.mantissa >= 0x100000u - (1u << (20 - dev().getEffectiveBits())); }
+Result showSample(Call& c, Result r, const opt::Sample& s) {
+  // The driver has stored it with this error.
+  if (r.ok() && !std::isfinite(s.lux)) r = answer(Status::Error(Err::CRC_ERROR, "Sample exponent out of range", s.exponent));
   c.value("ulx", r, microLux(s.adcCodes), named("light", 6, "lx"));
   c.value("codes", r, s.adcCodes);
   c.value("exponent", r, s.exponent, named("range of the value"));
   c.value("counter", r, s.counter);
   c.value("crc", r, s.crcValid ? "ok" : "bad");
   c.value("saturated", r, yesNo(isSaturated(s)));
+  return r;
 }
+constexpr Result STOPPED = {"CANCELLED", -1, 0, ""};  // the console says why
+
+/// Until look() gives something else than "not yet". After a stop it does not look again. The driver ends its jobs itself.
+template <class Look>
+Result waitFor(const Status& started, Look&& look) {
+  if (!started.ok() && !started.inProgress()) return answer(started);
+  for (const uint32_t begin = now(); now() - begin < waitMs();) {
+    const Status s = look();
+    if (!s.inProgress() && !s.is(Err::MEASUREMENT_NOT_READY)) return answer(s);
+    if (!app->console.wait(1, END_MS)) return STOPPED;
+  }
+  return answer(Status::Error(Err::TIMEOUT, "No new sample"));
+}
+Result newSample(const Status& started, opt::Sample& s) {
+  return waitFor(started, [&] {
+    (void)dev().poll(now(), 0);  // the time, for a driver without clock
+    return dev().readSample(s);
+  });
+}
+/// A new measurement, in continuous mode the next one, or the one that runs already (BUSY).
 /// The overload flag belongs to all measurements since FLAGS was read before.
-Status readOne(Mode mode, opt::Sample& s, opt::Flags& flags) {
-  const Status st = dev().readBlocking(s, mode, waitMs());
-  return st.ok() ? dev().readFlags(flags) : st;
+Result readOne(Mode mode, opt::Sample& s, opt::Flags& flags) {
+  const Status started = dev().getMode() == Mode::CONTINUOUS ? Status::Ok() : dev().startConversion(mode);
+  const Result r = newSample(started.is(Err::BUSY) ? Status::Ok() : started, s);
+  return r.ok() ? answer(dev().readFlags(flags)) : r;
 }
 Result readAs(Call& c, Mode mode) {
   opt::Sample s;
   opt::Flags flags;
-  const Result r = answer(readOne(mode, s, flags));
-  showSample(c, r, s);
-  c.value("overload", r, yesNo(flags.overload));
-  if (r.ok()) c.effect(Effect::Changed);  // reading FLAGS clears them
+  const Result r = readOne(mode, s, flags);
+  c.value("overload", showSample(c, r, s), yesNo(flags.overload));
   return r;
 }
 Result read(Call& c) { return readAs(c, Mode::ONE_SHOT); }
 Result readForced(Call& c) { return readAs(c, Mode::ONE_SHOT_FORCED_AUTO); }
-bool isWorthAnother(Err e) { return e == Err::CRC_ERROR || e == Err::I2C_ERROR || (e >= Err::I2C_NACK_ADDR && e <= Err::I2C_BUS); }
+bool isWorthAnother(const Result& r) {
+  const Err e = static_cast<Err>(r.number);
+  return r.ok() || e == Err::CRC_ERROR || e == Err::I2C_ERROR || (e >= Err::I2C_NACK_ADDR && e <= Err::I2C_BUS);
+}
 /// Gives each new sample to show(result, sample, flags). A lost transfer or a wrong check sum is one failed sample, every other error ends the job.
 template <class ShowFunction>
 void readMany(Call& c, ShowFunction&& show) {
@@ -301,10 +329,10 @@ void readMany(Call& c, ShowFunction&& show) {
   for (uint32_t i = 0; i < count && c.keepGoing(); ++i) {
     opt::Sample s;
     opt::Flags flags;
-    const Status st = readOne(Mode::ONE_SHOT, s, flags);
-    show(answer(st), s, flags);
-    if (st.ok()) c.effect(Effect::Changed);
-    else if (!isWorthAnother(st.code)) return;
+    const Result r = readOne(Mode::ONE_SHOT, s, flags);
+    if (r.number == STOPPED.number) return;
+    show(r, s, flags);
+    if (!isWorthAnother(r)) return;
   }
 }
 Result readRows(Call& c) {
@@ -341,35 +369,28 @@ Result ready(Call& c) {
 }
 Result sample(Call& c) {
   opt::Sample s;
-  const Result r = answer(dev().readSample(s));
-  showSample(c, r, s);
-  return r;
+  return showSample(c, answer(dev().readSample(s)), s);
 }
 Result latest(Call& c) {
   opt::Sample s;
-  const Result r = answer(dev().readLatestSample(s));
-  showSample(c, r, s);
-  return r;
+  return showSample(c, answer(dev().readLatestSample(s)), s);
 }
 Result slot(Call& c) {
   opt::Sample s;
-  const Result r = answer(dev().readSampleSlot(static_cast<uint8_t>(c.integer(0)), s));
-  showSample(c, r, s);
-  return r;
+  return showSample(c, answer(dev().readSampleSlot(static_cast<uint8_t>(c.integer(0)), s)), s);
 }
-void showBurst(Call& c, const Result& r, const opt::BurstFrame& frame) {
+Result showBurst(Call& c, Result r, const opt::BurstFrame& frame) {
   for (const opt::Sample* s : {&frame.newest, &frame.fifo0, &frame.fifo1, &frame.fifo2}) {
-    showSample(c, r, *s);
+    r = showSample(c, r, *s);
     c.value("older", r, dev().sampleCounterDelta(s->counter, frame.newest.counter), named("measurements before the newest"));
     c.row();
-    if (!r.ok()) return;
+    if (!r.ok()) break;
   }
+  return r;
 }
 Result burst(Call& c) {
   opt::BurstFrame frame;
-  const Result r = answer(dev().readBurst(frame));
-  showBurst(c, r, frame);
-  return r;
+  return showBurst(c, answer(dev().readBurst(frame)), frame);
 }
 Result value(Call& c) {
   float lux = 0;
@@ -382,14 +403,15 @@ Result value(Call& c) {
   else c.value("ulx", r, micro, named("light", 6, "lx"));
   return r;
 }
-/// One turn of a loop that never waits.
+/// One turn of a loop that never waits. Only the counter of the driver tells that tick() has met an error.
 Result tryOnce(Call& c) {
+  const uint32_t failed = dev().totalFailures();
   dev().tick(now());
   bool did = false;
   float lux = 0;
   opt::Sample s;
   const bool whole = c.choice(0) == 0;
-  const Result r = answer(whole ? dev().tryReadSample(s, did) : dev().tryReadLux(lux, did));
+  const Result r = answer(dev().totalFailures() != failed ? dev().lastError() : whole ? dev().tryReadSample(s, did) : dev().tryReadLux(lux, did));
   c.value("new", r, yesNo(did));
   if (did && whole) showSample(c, r, s);
   else if (did) c.value("mlx", r, steps(lux, 1e3), named("light", 3, "lx"));
@@ -397,8 +419,8 @@ Result tryOnce(Call& c) {
 }
 Result last(Call& c) {
   opt::Sample s;
-  const Result r = answer(dev().getLastSample(s));
-  showSample(c, r, s);
+  const Status found = dev().getLastSample(s);
+  const Result r = showSample(c, answer(found), s);
   if (!r.ok()) return r;
   c.value("full_mlx", steps(dev().getSampleFullScaleLux(s), 1e3), named("full range", 3, "lx"));
   c.value("step_ulx", steps(dev().getSampleResolutionLux(s), 1e6), named("one step", 6, "lx"));
@@ -408,9 +430,8 @@ Result last(Call& c) {
 }
 Result lastBurst(Call& c) {
   opt::BurstFrame frame;
-  const Result r = answer(dev().getLastBurst(frame));
-  showBurst(c, r, frame);
-  return r;
+  const Status found = dev().getLastBurst(frame);
+  return showBurst(c, answer(found), frame);
 }
 void showFlags(Call& c, const Result& r, const opt::Flags& flags) {
   c.value("overload", r, yesNo(flags.overload));
@@ -422,15 +443,10 @@ Result flags(Call& c) {
   opt::Flags flags;
   const Result r = answer(dev().readFlags(flags));
   showFlags(c, r, flags);
-  if (r.ok()) c.effect(Effect::Changed);
   return r;
 }
 Result clearReady(Call&) { return answer(dev().clearConversionReadyFlag()); }
-Result clearFlags(Call& c) {
-  const Result r = answer(dev().clearFlags());
-  if (r.ok()) c.effect(Effect::Changed);
-  return r;
-}
+Result clearFlags(Call&) { return answer(dev().clearFlags()); }
 
 // ---------------------------------------------------------------- settings
 opt::Config setup() {
@@ -491,17 +507,63 @@ Result setPackage(Call& c) {
 
 // ---------------------------------------------------------------- INT
 Result setIntOut(Call& c) { return verified(c, dev().setIntDirection(opt::IntDirection::PIN_OUTPUT)); }
-/// Works in every state, because the test runner ends a load with it. Without the driver only the direction bit changes.
+/// One of the registers 8 to 11, with the driver if it is started.
+Result put(uint8_t reg, uint16_t word) {
+  opt::OPT4001& d = dev();
+  if (!d.isInitialized()) {
+    const uint8_t tx[] = {reg, static_cast<uint8_t>(word >> 8), static_cast<uint8_t>(word)};
+    return answer(opt4001_bus::answer(app->bus.write(app->answered, tx, sizeof tx, TRANSFER_MS)));
+  }
+  if (reg == cmd::REG_THRESHOLD_L) return answer(d.setThresholds(unpacked(word), d.getConfig().highThreshold));
+  if (reg == cmd::REG_THRESHOLD_H) return answer(d.setThresholds(d.getConfig().lowThreshold, unpacked(word)));
+  return answer(reg == cmd::REG_CONFIGURATION ? d.writeConfiguration(word) : d.writeIntConfiguration(word));
+}
+/// Takes the load away from INT and clears the flags, else the next init would show an old alert again.
+/// INT is an open drain output. Active low: it lets go, and that comes first. Active high: the pull-up would make that the
+/// active level, so the chip holds the line low: limits that no light reaches, a latched alert ends with the flags.
+Result takeLoad(bool& isHeld) {
+  const bool isStarted = dev().isInitialized();
+  const uint8_t address = isStarted ? dev().getConfig().i2cAddress : app->answered;
+  Registers all = remembered();
+  uint16_t word = cmd::DEVICE_ID_RESET, polarity = all.config;
+  Result r;
+  if (!isStarted) {
+    r = readDirect(address, cmd::REG_DEVICE_ID, word);
+    r = checked(r, word);
+    if (r.ok()) r = readDirect(address, cmd::REG_INT_CONFIGURATION, all.intConfig);
+  }
+  if (r.ok() && (!isStarted || dev().hardwareConfigDirty())) r = readDirect(address, cmd::REG_CONFIGURATION, polarity);
+  if (!r.ok()) return r;
+  isHeld = (polarity & cmd::MASK_INT_POL) != 0;
+  if (!isStarted) all.config = withoutMode(polarity);
+  const unsigned line = isHeld ? (all.intConfig & ~cmd::MASK_INT_CFG) | cmd::MASK_INT_DIR : all.intConfig & ~cmd::MASK_INT_DIR;
+  const struct {
+    uint8_t reg;
+    uint16_t word;
+  } WORDS[] = {{cmd::REG_THRESHOLD_L, cmd::THRESHOLD_L_RESET},
+               {cmd::REG_THRESHOLD_H, cmd::THRESHOLD_H_RESET},
+               {cmd::REG_CONFIGURATION, static_cast<uint16_t>(all.config | cmd::MASK_INT_POL | cmd::MASK_LATCH)},
+               {cmd::REG_INT_CONFIGURATION, static_cast<uint16_t>(line)}};
+  const size_t first = isHeld ? 0 : 3;
+  const auto clear = [&] { return isStarted ? answer(dev().clearFlags()) : readDirect(address, cmd::REG_FLAGS, word); };
+  for (size_t i = first; r.ok() && i < 4; ++i) {
+    if (isHeld && i == 3) r = clear();
+    if (r.ok()) r = put(WORDS[i].reg, WORDS[i].word);
+  }
+  if (r.ok() && !isHeld) r = clear();
+  for (size_t i = first; r.ok() && i < 4; ++i) {
+    r = readDirect(address, WORDS[i].reg, word);
+    if (r.ok() && word != WORDS[i].word) r = different(word);
+  }
+  return r;
+}
+/// Works in every state, because the test runner ends a load with it.
 Result setIntIn(Call& c) {
-  if (dev().isInitialized()) return verified(c, dev().setIntDirection(opt::IntDirection::PIN_INPUT));
-  c.hexValue("addr", app->answered, 2);
-  uint16_t word = 0, found = 0;
-  Result r = readDirect(app->answered, cmd::REG_INT_CONFIGURATION, word);
-  word &= static_cast<uint16_t>(~cmd::MASK_INT_DIR);
-  const uint8_t tx[] = {cmd::REG_INT_CONFIGURATION, static_cast<uint8_t>(word >> 8), static_cast<uint8_t>(word)};
-  if (r.ok()) r = answer(opt4001_bus::answer(app->bus.write(app->answered, tx, sizeof tx, TRANSFER_MS)));
-  if (r.ok()) r = readDirect(app->answered, cmd::REG_INT_CONFIGURATION, found);
-  if (r.ok() && found != word) r = different(found);
+  bool isHeld = false;
+  if (!dev().isInitialized()) c.hexValue("addr", app->answered, 2);
+  const Result r = takeLoad(isHeld);
+  if (!dev().isInitialized()) dev().unbind();  // own attach would write the old output again
+  if (r.ok()) c.atEnd("int_line", isHeld ? "held_low" : "released");
   c.verified(r.ok());
   return r;
 }
@@ -566,7 +628,6 @@ Result dump(Call& c) {
   uint8_t bytes[26] = {};
   const Result r = answer(dev().readRegisters(cmd::REG_RESULT, bytes, sizeof bytes));
   if (!r.ok()) return r;
-  c.effect(Effect::Changed);  // register 12 are the flags
   for (unsigned reg = 0; reg < sizeof bytes / 2; ++reg) {
     c.value("reg", reg);
     c.hexValue("value", static_cast<unsigned>(bytes[2 * reg] << 8 | bytes[2 * reg + 1]), 4);
@@ -574,14 +635,14 @@ Result dump(Call& c) {
   }
   return r;
 }
-/// The mode field goes back to 0 when a measurement ends, so it is not compared for a start.
+/// The mode field of a single measurement goes back to 0 when it ends.
 Result sameWord(Call& c, const Status& written, uint8_t reg, uint16_t wanted) {
   uint16_t found = 0;
   Result r = answer(written);
   if (r.ok()) r = answer(dev().readRegister16(reg, found));
   const unsigned mode = (wanted & cmd::MASK_MODE) >> cmd::BIT_MODE;
-  const bool starts = reg == cmd::REG_CONFIGURATION && (mode == 1 || mode == 2);
-  if (r.ok() && (starts ? withoutMode(found ^ wanted) : found ^ wanted) != 0) r = different(found);
+  if (reg == cmd::REG_CONFIGURATION && (mode == 1 || mode == 2) && found == withoutMode(wanted)) wanted = found;
+  if (r.ok() && found != wanted) r = different(found);
   c.verified(r.ok());
   return r;
 }
@@ -618,7 +679,7 @@ Result ownState(Call& c) {
   c.value("last_status", errorOf(dev().lastPollStatus().code));
   c.value("has_sample", yesNo(dev().hasSample()), named("a sample is stored"));
   c.value("new_samples", dev().freshSampleCount(), named("new samples since the start"));
-  c.value("clock", yesNo(dev().getConfig().nowMs != nullptr));  // only init gives it. Without it read ends with INVALID_CONFIG
+  c.value("clock", yesNo(dev().getConfig().nowMs != nullptr));  // only init gives it. Without it the calls that block end with INVALID_CONFIG
   return {};
 }
 Result ownBind(Call&) {
@@ -631,35 +692,23 @@ Result ownUnbind(Call&) {
   dev().unbind();
   return {};
 }
-Result ownAttach(Call& c) {
-  const Result r = byHand(c, dev().startAttach());
-  c.verified(r.ok() && compared().ok());
-  return r;
-}
+Result ownAttach(Call& c) { return verified(c, byHand(c, dev().startAttach())); }
 Result ownRead(Call& c) {
   const Result r = byHand(c, dev().startReadSample());
   opt::Sample s;
   if (r.ok()) (void)dev().getLastSample(s);
-  showSample(c, r, s);
-  return r;
+  return showSample(c, r, s);
 }
 Result ownBurst(Call& c) {
   const Result r = byHand(c, dev().startReadBurst());
   opt::BurstFrame frame;
   if (r.ok()) (void)dev().getLastBurst(frame);
-  showBurst(c, r, frame);
-  return r;
+  return showBurst(c, r, frame);
 }
 Result ownMeasure(Call& c) {
-  const Result r = byHand(c, dev().startConfigureMeasurement(static_cast<opt::Range>(c.integer(0)), static_cast<opt::ConversionTime>(c.integer(1)), modeOf(c, 2), c.isOn(3)));
-  c.verified(r.ok() && compared().ok());
-  return r;
+  return verified(c, byHand(c, dev().startConfigureMeasurement(static_cast<opt::Range>(c.integer(0)), static_cast<opt::ConversionTime>(c.integer(1)), modeOf(c, 2), c.isOn(3))));
 }
-Result ownReset(Call& c) {
-  const Result r = byHand(c, dev().startResetAndReapply());
-  c.verified(r.ok() && compared().ok());
-  return r;
-}
+Result ownReset(Call& c) { return verified(c, byHand(c, dev().startResetAndReapply())); }
 Result ownPoll(Call& c) {
   const bool runs = dev().pollBusy();
   const uint32_t before = app->transfers;
@@ -670,50 +719,46 @@ Result ownPoll(Call& c) {
 }
 
 // ---------------------------------------------------------------- selftest
-constexpr Result STOPPED = {"CANCELLED", -1, 0, ""};  // the console says why
-
-/// Until look() gives something else than "not yet". The driver ends its jobs itself, a sample gets four times its longest time.
-template <class Look>
-Result waitFor(Call& c, const Status& started, Look&& look) {
-  if (!started.ok() && !started.inProgress()) return answer(started);
-  for (const uint32_t begin = now(); now() - begin < 2 * waitMs();) {
-    if (!c.pause(1)) return STOPPED;
-    const Status s = look();
-    if (!s.inProgress() && !s.is(Err::MEASUREMENT_NOT_READY)) return answer(s);
-  }
-  return answer(Status::Error(Err::TIMEOUT, "No new sample"));
-}
 Result testIdentity(Call&) {
   uint16_t id = 0;
   const Result r = answer(dev().readDeviceId(id));
-  return r.ok() && id != cmd::DEVICE_ID_RESET ? wrong("DEVICE_ID_MISMATCH", "This is no OPT4001", id) : r;
+  return checked(r, id);
 }
-/// Every setting gets another value than it had. INT stays an input, so nothing outside is switched.
+/// Every setting gets another value than it had. INT is not active meanwhile, also if the chip has to hold it (takeLoad).
 Result testSetters(Call&) {
   opt::OPT4001& d = dev();
   const auto next = [](auto value, unsigned count) { return static_cast<decltype(value)>((static_cast<unsigned>(value) + 1) % count); };
-  Status s = d.setIntDirection(opt::IntDirection::PIN_INPUT);
-  if (s.ok()) s = d.setMode(Mode::POWER_DOWN);
+  const opt::InterruptPolarity polarity = d.getInterruptPolarity();
+  const opt::InterruptLatch latch = d.getInterruptLatch();
+  bool isHeld = false;
+  if (d.getIntDirection() == opt::IntDirection::PIN_OUTPUT) {
+    const Result taken = takeLoad(isHeld);
+    if (!taken.ok()) return taken;
+  }
+  Status s = d.setMode(Mode::POWER_DOWN);
   if (s.ok()) s = d.setRange(d.getRange() == opt::Range::AUTO ? opt::Range::RANGE_3 : opt::Range::AUTO);
   if (s.ok()) s = d.setConversionTime(next(d.getConversionTime(), 12));
   if (s.ok()) s = d.setQuickWake(!d.getQuickWake());
   if (s.ok()) s = d.setBurstMode(!d.getBurstMode());
   if (s.ok()) s = d.setInterruptLatch(next(d.getInterruptLatch(), 2));
-  if (s.ok()) s = d.setInterruptPolarity(next(d.getInterruptPolarity(), 2));
+  if (s.ok() && !isHeld) s = d.setInterruptPolarity(next(polarity, 2));
   if (s.ok()) s = d.setFaultCount(next(d.getFaultCount(), 4));
   if (s.ok()) s = d.setIntConfig(d.getIntConfig() == opt::IntConfig::FIFO_FULL ? opt::IntConfig::EVERY_CONVERSION : opt::IntConfig::FIFO_FULL);
   if (s.ok()) s = d.setThresholds(unpacked(0x1234), unpacked(0x8765));
   const Result r = s.ok() ? compared() : answer(s);
   if (!r.ok()) return r;
-  s = d.configureMeasurement(opt::Range::AUTO, opt::ConversionTime::MS_25, Mode::POWER_DOWN);
+  s = d.setInterruptPolarity(polarity);
+  if (s.ok()) s = d.setInterruptLatch(latch);
+  if (s.ok()) s = d.restoreDefaultThresholds();  // no light reaches them, so no alert waits for the end
+  if (s.ok()) s = d.configureMeasurement(opt::Range::AUTO, opt::ConversionTime::MS_25, Mode::POWER_DOWN);
   if (s.ok()) s = d.setIntConfig(opt::IntConfig::THRESHOLD);  // the other functions delay a burst
   if (s.ok()) s = d.setBurstMode(true);
   return answer(s);
 }
-Result testSingle(Call& c) {
+Result testSingle(Call&) {
   opt::Sample s;
   for (const Mode mode : {Mode::ONE_SHOT, Mode::ONE_SHOT_FORCED_AUTO}) {
-    const Result r = waitFor(c, dev().startConversion(mode), [&] { return dev().readSample(s); });
+    const Result r = newSample(dev().startConversion(mode), s);
     if (!r.ok()) return r;
   }
   return {};
@@ -721,22 +766,23 @@ Result testSingle(Call& c) {
 Result testBlocking(Call&) {
   opt::Sample s;
   float lux = 0;
-  Status st = dev().readFreshBlocking(s, waitMs());
+  Status st = dev().readBlocking(s, waitMs());
+  if (st.ok()) st = dev().readFreshBlocking(s, waitMs());
   if (st.ok()) st = dev().readBlockingLux(lux, waitMs());
   return answer(st);
 }
-Result testStaged(Call& c) {
+Result testStaged(Call&) {
   const auto turn = [] { return dev().poll(now()); };
-  Result r = waitFor(c, dev().startConfigureMeasurement(opt::Range::AUTO, opt::ConversionTime::MS_12_7, Mode::CONTINUOUS), turn);
-  if (r.ok()) r = waitFor(c, dev().startReadSample(), turn);
-  return r.ok() ? waitFor(c, dev().startReadBurst(), turn) : r;
+  Result r = waitFor(dev().startConfigureMeasurement(opt::Range::AUTO, opt::ConversionTime::MS_12_7, Mode::CONTINUOUS), turn);
+  if (r.ok()) r = waitFor(dev().startReadSample(), turn);
+  return r.ok() ? waitFor(dev().startReadBurst(), turn) : r;
 }
 /// Four measurements one behind the other, seen in their counters.
 Result testHistory(Call& c) {
   opt::BurstFrame frame;
-  Result r = waitFor(c, dev().setMode(Mode::CONTINUOUS), [&] { return dev().readBurst(frame); });
+  Result r = waitFor(dev().setMode(Mode::CONTINUOUS), [&] { return dev().readBurst(frame); });
   if (r.ok() && !c.pause(6 * dev().getConversionTimeMs())) return STOPPED;
-  if (r.ok()) r = waitFor(c, Status::Ok(), [&] { return dev().readBurst(frame); });
+  if (r.ok()) r = waitFor(Status::Ok(), [&] { return dev().readBurst(frame); });
   if (!r.ok()) return r;
   int32_t older = 0;
   for (const opt::Sample* s : {&frame.fifo0, &frame.fifo1, &frame.fifo2}) {
@@ -749,19 +795,23 @@ constexpr struct {
   Function run;
 } CHECKS[] = {{"identity", testIdentity}, {"setters", testSetters}, {"single", testSingle}, {"blocking", testBlocking}, {"staged", testStaged}, {"history", testHistory}};
 
-/// Works whatever the test has left: a job, a measurement, a write that failed.
-Result restore(const Registers& before) {
-  Result r;
-  for (int attempt = 0; attempt < 3; ++attempt) {
+/// Works whatever the test has left: a job, a measurement, a write that failed. Before INT may drive again, its level is
+/// the old one and the flags are clear. The first error stays visible, also if a later turn works.
+void restore(Call& c, const Registers& before) {
+  Result first, r;
+  for (int turn = 0; turn < 3; ++turn) {
     (void)dev().cancelPollJob();
-    Status s = dev().setThresholds(unpacked(before.low), unpacked(before.high));
+    Status s = dev().writeConfiguration(before.config);
+    if (s.ok()) s = dev().setThresholds(unpacked(before.low), unpacked(before.high));
+    if (s.ok()) s = dev().clearFlags();
     if (s.ok()) s = dev().writeIntConfiguration(before.intConfig);
-    if (s.ok()) s = dev().writeConfiguration(before.config);
     if (s.ok()) s = dev().recover();
     r = s.ok() ? compared() : answer(s);
+    if (first.ok()) first = r;
     if (r.ok()) break;
   }
-  return r;
+  c.cleanup(first);
+  c.restored(r.ok());
 }
 Result selftest(Call& c) {
   c.startJob(30000);
@@ -779,10 +829,7 @@ Result selftest(Call& c) {
     }
     c.value("passed", check.name, plain());
   }
-  if (!wrote) return r;
-  const Result back = restore(before);
-  c.cleanup(back);
-  c.restored(back.ok());
+  if (wrote) restore(c, before);
   return r;
 }
 
@@ -799,13 +846,13 @@ constexpr Row TABLE[] = {
     Row("read", "<count:1..10000>", Class::Clears, "light", "New measurements, one row for each", readRows).example("read 10"),
     Row("start", "", Class::Read, "light", "Start one measurement and do not wait (mode power)", start),
     Row("start", "forced", Class::Read, "light", "The same, the range is searched from the start", startForced),
-    Row("ready", "", Class::Read, "light", "Has a measurement ended? sample then finds out if it is new", ready),
-    Row("sample", "", Class::Read, "light", "Read it when it is ready", sample),
-    Row("value", "<lux|milli|micro>", Class::Read, "light", "The same, only the light in this unit", value).example("value micro"),
-    Row("try", "<sample|lux>", Class::Read, "light", "One turn of a loop that never waits", tryOnce).example("try sample"),
+    Row("ready", "", Class::Clears, "light", "Has a measurement ended? sample then finds out if it is new", ready),
+    Row("sample", "", Class::Clears, "light", "Read it when it is ready", sample),
+    Row("value", "<lux|milli|micro>", Class::Clears, "light", "The same, only the light in this unit", value).example("value micro"),
+    Row("try", "<sample|lux>", Class::Clears, "light", "One turn of a loop. init and recover make an old sample new again", tryOnce).example("try sample"),
     Row("latest", "", Class::Read, "light", "Read the result registers, ready or not", latest),
-    Row("slot", "<slot:0..3>", Class::Read, "light", "0: as sample, 1 to 3: one of the stored samples", slot).example("slot 1"),
-    Row("burst", "", Class::Read, "light", "The new sample and the three before it", burst),
+    Row("slot", "<slot:0..3>", Class::Clears, "light", "0: as sample, 1 to 3: one of the stored samples", slot).example("slot 1"),
+    Row("burst", "", Class::Clears, "light", "The new sample and the three before it", burst),
     Row("last", "", Class::Cached, "light", "The sample that was read last, and its age", last),
     Row("last burst", "", Class::Cached, "light", "The four samples of the last burst", lastBurst),
     Row("flags", "", Class::Clears, "light", "Read the flags, that clears them", flags),
@@ -832,7 +879,7 @@ constexpr Row TABLE[] = {
     Row("health", "", Class::Cached, "chip", "Counters and last errors of the driver", health).alias("drv"),
 
     Row("int", "", Class::Cached, "int-pin", "Is INT active? Needs the pin of the board", showInt),
-    Row("int dir", "in", Class::Setting, "int-pin", "INT lets go, a low pulse then starts a measurement", setIntIn).off(),
+    Row("int dir", "in", Class::Setting, "int-pin", "INT lets go, with int pol high it is held low. Clears the flags", setIntIn).off(),
     Row("int dir", "out", Class::Load, "int-pin", "The chip drives INT", setIntOut).change(INT_EFFECT).example("int dir out confirm"),
     Row("int cfg", "<limits|sample|fifo>", Class::Load, "int-pin", "What INT shows: limits, each or 4 samples", setIntFunction).change(INT_EFFECT).example("int cfg limits confirm"),
     Row("int pol", "<low|high>", Class::Load, "int-pin", "Active level of INT", setIntPolarity).change(INT_EFFECT).example("int pol low confirm"),
@@ -870,8 +917,8 @@ constexpr Row TABLE[] = {
     Row("own", "", Class::Cached, "owner", "State of the jobs that own poll moves on", ownState),
     Row("own bind", "", Class::Setting, "owner", "Bind to the address of addr, without clock and transfer", ownBind),
     Row("own attach", "", Class::Setting, "owner", "Check the identity and write the settings", ownAttach),
-    Row("own read", "", Class::Read, "owner", "Read the new sample", ownRead),
-    Row("own burst", "", Class::Read, "owner", "Read the new sample and the three before it", ownBurst),
+    Row("own read", "", Class::Clears, "owner", "Read the new sample", ownRead),
+    Row("own burst", "", Class::Clears, "owner", "Read the new sample and the three before it", ownBurst),
     Row("own measure", "<range:0..12> <ctime:0..11> <power|cont> <on|off>", Class::Setting, "owner", "As measure", ownMeasure).example("own measure 12 8 cont off"),
     Row("own reset", "", Class::Bus, "owner", "As busreset apply", ownReset).change(RESET_EFFECT),
     Row("own poll", "<transfers:0..255>", Class::Setting, "owner", "Move it on with so many transfers at most", ownPoll)
@@ -880,7 +927,7 @@ constexpr Row TABLE[] = {
     Row("own unbind", "", Class::Setting, "owner", "Forget chip and settings, no transfer", ownUnbind),
 
     Row("stress", "<count:1..100000>", Class::Clears, "tests", "Many measurements, one row for 100", stress).example("stress 1000"),
-    Row("selftest", "", Class::Setting, "tests", "All kinds of calls, INT off meanwhile", selftest),
+    Row("selftest", "", Class::Setting, "tests", "All kinds of calls. INT is off meanwhile, the flags are clear then", selftest),
 };
 static_assert(firstBadRow(TABLE) == -1);
 
@@ -892,8 +939,12 @@ const char* cleanOf(std::string_view gitStatus) { return gitStatus == "clean" ? 
 I2cResult Opt4001Console::ReportedBus::transfer(uint8_t address, const uint8_t* tx, size_t txSize, uint8_t* rx, size_t rxSize, uint32_t limitMs) {
   ++owner_.transfers;
   const I2cResult r = owner_.board.bus.transfer(address, tx, txSize, rx, rxSize, limitMs);
-  if (r.ok() && address >= 0x44 && address <= 0x46) owner_.answered = address;  // no general call and no alert address
-  owner_.console.effect(rxSize || r.noEffect() ? Effect::None : r.ok() ? Effect::Changed : Effect::Unknown);
+  if (r.ok() && rxSize == 2 && txSize && tx[0] == cmd::REG_DEVICE_ID && (rx[0] << 8 | rx[1]) == cmd::DEVICE_ID_RESET) owner_.answered = address;
+  // Two reads change something: FLAGS are clear then, and who answers to an alert lets INT go. Without an alert nobody answers.
+  const bool isAlert = address == cmd::ALERT_RESPONSE_ADDRESS;
+  const bool changes = !rxSize || isAlert || (txSize && tx[0] <= cmd::REG_FLAGS && tx[0] + rxSize / 2 > cmd::REG_FLAGS);
+  const bool isNobody = r.noEffect() || (isAlert && r.maybeNack);
+  owner_.console.effect(!changes || isNobody ? Effect::None : r.ok() ? Effect::Changed : Effect::Unknown);
   return r;
 }
 

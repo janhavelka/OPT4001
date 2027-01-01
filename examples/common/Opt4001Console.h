@@ -31,7 +31,7 @@ class Opt4001Console {
   static const testkit::Row* table(size_t& rows);
 
   // ---------------------------------------------------------------- for the rows
-  /// Tells the console what every write did. Driver and rows use the bus only through it.
+  /// Tells the console what every transfer did. Driver and rows use the bus only through it.
   class ReportedBus final : public testkit::I2cBus {
    public:
     explicit ReportedBus(Opt4001Console& owner) : owner_(owner) {}
@@ -50,6 +50,6 @@ class Opt4001Console {
   OPT4001::OPT4001 sensor;
   uint32_t transfers = 0;             // of the bus, for "own poll"
   uint8_t address = board.address;    // for the next init
-  uint8_t answered = board.address;   // the OPT4001 that has answered last
+  uint8_t answered = board.address;   // where the last identity was right
   bool picoStar = board.picoStar;     // for the next init
 };

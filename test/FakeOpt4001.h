@@ -28,6 +28,7 @@ struct FakeOpt4001 {
   bool intActive = false;
   uint32_t measurements = 0;  // since the start of the test
   uint32_t writes = 0;
+  uint32_t flagReads = 0;     // these clear register 12
   uint32_t wrongWrite = ~0u;  // in this one a bit arrives wrong
 
   FakeOpt4001() { reset(); }
@@ -76,8 +77,8 @@ struct FakeOpt4001 {
     }
     return true;
   }
-  /// Level at the pin with its pull-up.
-  bool intLevel() const { return intActive == ((reg[0x0A] & 0x04) != 0); }
+  /// Level at the pin with its pull-up, without the short pulses of the functions "each" and "4 samples". As an input the chip does not hold the line.
+  bool intLevel() const { return !(reg[0x0B] & 0x10) || (intActive && !shownElse()) == ((reg[0x0A] & 0x04) != 0); }
   bool isRunning() const { return runs_; }
 
   static uint16_t checkSum(unsigned e, uint32_t m, unsigned c) {
@@ -94,6 +95,7 @@ struct FakeOpt4001 {
  private:
   unsigned mode() const { return reg[0x0A] >> 4 & 3; }
   bool isBurst() const { return reg[0x0B] & 1; }
+  bool shownElse() const { return reg[0x0B] >> 2 & 3; }
   uint32_t conversionUs() const {
     constexpr uint32_t TIMES[16] = {600, 1000, 1800, 3400, 6500, 12700, 25000, 50000, 100000, 200000, 400000, 800000};
     return static_cast<uint32_t>(TIMES[reg[0x0A] >> 6 & 15] * slowness);
@@ -115,6 +117,7 @@ struct FakeOpt4001 {
     return place < 0x12 ? reg[place] ^ readXor[place] : 0;
   }
   void clearFlags() {
+    ++flagReads;
     reg[0x0C] = 0;
     alerts_ = false;
     if (isLatched()) intActive = false;
@@ -122,7 +125,7 @@ struct FakeOpt4001 {
   bool isLatched() const { return reg[0x0A] & 0x08; }
 
   void finish() {
-    // 8.4.5: a short measurement has fewer bits, the others are 0
+    // 8.4.6: a short measurement has fewer bits, the others are 0
     constexpr uint8_t BITS[16] = {9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20};
     const double wanted = light() / luxPerCode;
     const uint64_t codes = wanted > 268435455.0 * 2 ? 268435455ull * 2 : static_cast<uint64_t>(wanted);
@@ -130,7 +133,7 @@ struct FakeOpt4001 {
     if (e == 12) for (e = 0; e < 8 && codes >> e > 0xFFFFF;) ++e;
     uint64_t m = codes >> e;
     if (m > 0xFFFFF) m = 0xFFFFF, reg[0x0C] |= 0x08;
-    else m &= ~((uint64_t{1} << (20 - BITS[reg[0x0A] >> 6 & 15])) - 1);
+    m &= ~((uint64_t{1} << (20 - BITS[reg[0x0A] >> 6 & 15])) - 1);
     ++measurements;
     counter_ = (counter_ + 1) & 15;
     std::memmove(reg + 2, reg, 6 * sizeof reg[0]);
@@ -149,9 +152,8 @@ struct FakeOpt4001 {
     const bool isHigh = high_ >= needed;
     if (isLatched()) reg[0x0C] |= isHigh ? 2 : 1;
     else reg[0x0C] = static_cast<uint16_t>((reg[0x0C] & 0xFFFC) | (isHigh ? 2 : 1));
-    if ((reg[0x0B] >> 2 & 3) != 0) return;  // INT shows something else
     intActive = isLatched() || isHigh;
-    alerts_ = isLatched();
+    alerts_ = isLatched() && !shownElse();
   }
   /// 8.5.2.4: only in the latched mode, and the flags stay.
   bool answerAlert(uint8_t* data, size_t size) {

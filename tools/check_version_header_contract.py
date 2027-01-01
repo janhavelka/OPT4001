@@ -114,6 +114,8 @@ def main() -> int:
     with tempfile.TemporaryDirectory() as folder:
         if git_info(Path(folder)) != ("unknown", "unknown"):
             return fail(f"the build stores {git_info(Path(folder))} where Git fails")
+    if git_info(ROOT / "include") != ("unknown", "unknown"):
+        return fail("the build stores the commit of a repository that only contains the library")
 
     print("Version header contract PASSED")
     if generator_check.stdout.strip():
