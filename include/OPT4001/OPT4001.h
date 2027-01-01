@@ -331,6 +331,7 @@ public:
   /// starts a new counter sequence to support external resets. A failure before
   /// the readback preserves duplicate detection. If the readback fails or finds
   /// another value, the sensor state is lost as after invalidateDeviceState().
+  /// FLAGS bits that a readiness check has cleared stay for the next readFlags().
   Status recover();
   /// Tell the driver that the sensor may have lost or changed its settings,
   /// without I2C. Call it after a power loss, brown-out or reset of the sensor,
@@ -411,8 +412,10 @@ public:
   /// first read CONFIGURATION. A nonzero mode confirms activity and returns BUSY.
   /// Zero allows a new trigger immediately. A read error leaves the shot unresolved.
   /// A confirmed wait expires after 4 * getOneShotBudgetMs(ONE_SHOT_FORCED_AUTO)
-  /// + 1000 ms. Expiry neither proves completion nor cancels hardware. The next
-  /// start works, and a fresh read reports the expiry once with TIMEOUT.
+  /// + 1000 ms. Expiry neither proves completion nor cancels hardware. A fresh
+  /// read reports the expiry once with TIMEOUT. The sensor ignores a trigger
+  /// while it measures, so the next start first writes power-down and reads
+  /// CONFIGURATION. It returns BUSY without a trigger if the mode is not zero.
   Status startConversion();
   Status startConversion(Mode mode);
   /// Run the active poll-chunked job for at most `maxInstructions` I2C
@@ -712,7 +715,8 @@ public:
   Status readIntConfiguration(uint16_t& value);
   Status readIntConfiguration(IntConfigurationInfo& out);
   /// Uncertain delivery marks settings dirty and withdraws burst framing.
-  /// Desired settings change only on success.
+  /// Desired settings change only on success. In continuous mode the wait for
+  /// the next sample starts again.
   Status writeIntConfiguration(uint16_t value);
   Status readConfig(uint16_t& value) { return readConfiguration(value); }
   Status writeConfig(uint16_t value) { return writeConfiguration(value); }
@@ -742,6 +746,7 @@ public:
   /// writes can make cached settings dirty; use typed setters or recover after
   /// diagnostic writes that change configuration, INT settings or thresholds.
   /// A possible CONFIGURATION write during a shot makes completion uncertain.
+  /// A written one-shot mode counts as a shot of uncertain delivery.
   Status writeRegister16(uint8_t reg, uint16_t value);
   Status readRegister(uint8_t reg, uint16_t& value) { return readRegister16(reg, value); }
   Status writeRegister(uint8_t reg, uint16_t value) { return writeRegister16(reg, value); }
@@ -876,6 +881,7 @@ private:
   Status _probeReadiness();
   Status _checkOneShotStart();
   void _recordOneShot(Mode mode, bool unproven);
+  void _endShot(bool abandoned);
   void _observeRegister(uint8_t reg, uint16_t value);
   bool _expectedSetting(uint8_t reg, uint16_t& value) const;
   uint8_t _restartCheckRegister(const Sample& sample) const;
@@ -933,6 +939,7 @@ private:
   bool _conversionReady = false;
   uint32_t _readinessRetryMs = 0;
   bool _readinessRetryArmed = false;
+  bool _retryNeedsTime = false;  // The pause starts with the next time given by the caller.
   uint32_t _conversionStartMs = 0;
   bool _waitNeedsTime = false;   // The wait starts with the next time given by the caller.
   bool _waitExpired = false;     // tick() gave up a one-shot, the next read reports it.
@@ -945,6 +952,7 @@ private:
   bool _lastBurstValid = false;
   Mode _pendingMode = Mode::POWER_DOWN;
   bool _oneShotUnproven = false;
+  bool _shotAbandoned = false;   // Its wait has ended, the sensor may still measure.
   bool _oneShotReady = false;
   bool _lastFreshCounterValid = false;
   uint8_t _lastFreshCounter = 0;

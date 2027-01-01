@@ -295,8 +295,10 @@ void OPT4001::tick(uint32_t nowMs) {
   }
 
   if (_readinessRetryElapsed(nowMs) && _readinessProbeDue(nowMs) && !_probeReadiness().ok()) {
-    // A dead bus must not cost one transfer timeout in every loop pass.
+    // A dead bus must not cost one transfer timeout in every loop pass. A time
+    // given by the caller is older than the transfer, so wait for the next one.
     _armReadinessRetry();
+    _retryNeedsTime = true;
     return;
   }
   // The next read reports the end of the wait. In continuous mode that read
@@ -414,11 +416,11 @@ Status OPT4001::recover() {
 }
 
 Status OPT4001::invalidateDeviceState() {
-  if (!_initialized) {
-    return Status::Error(Err::NOT_INITIALIZED, "Driver not initialized");
-  }
   if (_pollJob != PollJob::NONE) {
     return Status::Error(Err::BUSY, "Poll job already active");
+  }
+  if (!_initialized) {
+    return Status::Error(Err::NOT_INITIALIZED, "Driver not initialized");
   }
   _loseDeviceState(
       Status::Error(Err::CONFIG_UNKNOWN, "Device state invalidated by the application"));
@@ -426,11 +428,11 @@ Status OPT4001::invalidateDeviceState() {
 }
 
 Status OPT4001::readAlertResponse(AlertResponse& out) {
-  if (!_initialized) {
-    return Status::Error(Err::NOT_INITIALIZED, "Driver not initialized");
-  }
   if (_pollJob != PollJob::NONE) {
     return Status::Error(Err::BUSY, "Poll job already active");
+  }
+  if (!_initialized) {
+    return Status::Error(Err::NOT_INITIALIZED, "Driver not initialized");
   }
   if (_config.i2cRead == nullptr) {
     return Status::Error(Err::INVALID_CONFIG, "Alert response requires Config::i2cRead");
@@ -568,10 +570,12 @@ Status OPT4001::startConversion(Mode mode) {
   if (_pollJob != PollJob::NONE) {
     return Status::Error(Err::BUSY, "Poll job already active");
   }
+  if (_deviceStateLost) {
+    return deviceStateLostStatus();
+  }
   if (_config.mode == Mode::CONTINUOUS && !_oneShotUnproven) {
     return Status::Error(Err::BUSY, "Continuous mode active");
   }
-  (void)_expireWait(_nowMs());
   Status st = _checkOneShotStart();
   if (!st.ok()) {
     return st;
@@ -599,6 +603,17 @@ Status OPT4001::_checkOneShotStart() {
   if (_deviceStateLost) {
     return deviceStateLostStatus();
   }
+  (void)_expireWait(_nowMs());
+  if (_shotAbandoned) {
+    // SBOS993A 8.4.1: the sensor ignores a trigger while it measures. Stop the
+    // old shot and look at the mode, or its result would end the new wait.
+    const Status st = _writeRegister16Tracked(cmd::REG_CONFIGURATION,
+                                              _buildConfigurationRegister(Mode::POWER_DOWN));
+    if (!st.ok()) {
+      return st;
+    }
+    _recordOneShot(Mode::ONE_SHOT, true);
+  }
   if (_oneShotUnproven) {
     const Status st = _probeReadiness();
     if (!st.ok()) {
@@ -609,6 +624,12 @@ Status OPT4001::_checkOneShotStart() {
     return Status::Error(Err::BUSY, "Conversion already in progress");
   }
   return Status::Ok();
+}
+
+void OPT4001::_endShot(bool abandoned) {
+  _shotAbandoned = abandoned;
+  _pendingMode = Mode::POWER_DOWN;
+  _conversionStarted = _config.mode == Mode::CONTINUOUS;
 }
 
 Status OPT4001::poll(uint32_t nowMs, uint8_t maxInstructions) {
@@ -998,6 +1019,9 @@ Status OPT4001::readFreshBlocking(Sample& out, Mode mode, uint32_t timeoutMs) {
   const Status access = _checkTrackedAccess();
   if (!access.ok()) {
     return access;
+  }
+  if (_deviceStateLost) {
+    return deviceStateLostStatus();
   }
   if (_config.mode != Mode::CONTINUOUS) {
     const Status st = startConversion(mode);
@@ -1674,6 +1698,9 @@ Status OPT4001::writeIntConfiguration(uint16_t value) {
   _config.intDirection = direction;
   _config.intConfig = config;
   _config.burstMode = (value & cmd::MASK_I2C_BURST) != 0;
+  if (_config.mode == Mode::CONTINUOUS) {
+    _startWait();
+  }
   return Status::Ok();
 }
 
@@ -1841,13 +1868,16 @@ Status OPT4001::_writeRegister16Tracked(uint8_t reg, uint16_t value) {
   }
   if (reg == cmd::REG_CONFIGURATION) {
     const Mode mode = static_cast<Mode>((value & cmd::MASK_MODE) >> cmd::BIT_MODE);
+    if (st.ok()) {
+      _shotAbandoned = false;
+    }
     if (_pendingMode != Mode::POWER_DOWN) {
       // A raw write or a failed setter may have stopped the shot. Successful
       // typed setters explicitly replace this state when they commit.
       _oneShotUnproven = true;
       _readinessRetryArmed = false;
-    } else if (!st.ok() && isOneShotMode(mode)) {
-      _recordOneShot(mode, true);
+    } else if (isOneShotMode(mode)) {
+      _recordOneShot(mode, true);  // startConversion() knows more after success.
     }
   }
   if (reg == cmd::REG_INT_CONFIGURATION) {
@@ -1889,6 +1919,11 @@ Status OPT4001::_refreshReadinessEvidence(bool& ready) {
   if (_deviceStateLost) {
     return deviceStateLostStatus();
   }
+  if (_waitExpired) {
+    // First, because an older result that nobody has read can still stand there.
+    _waitExpired = false;
+    return Status::Error(Err::TIMEOUT, "No measurement within the time limit");
+  }
   // Read the clock before the look: a measurement can end right after it, and
   // the task can rest there beyond the limit.
   const uint32_t nowMs = _nowMs();
@@ -1899,8 +1934,7 @@ Status OPT4001::_refreshReadinessEvidence(bool& ready) {
     }
   }
   ready = _conversionReady;
-  if (!ready && (_waitExpired || _expireWait(nowMs))) {
-    _waitExpired = false;
+  if (!ready && _expireWait(nowMs)) {
     if (_config.mode == Mode::CONTINUOUS) {
       // A chip that has restarted stays in power-down.
       uint16_t raw = 0;
@@ -1933,12 +1967,8 @@ bool OPT4001::_expireWait(uint32_t nowMs) {
     return false;
   }
   if (_pendingMode != Mode::POWER_DOWN) {
-    // The end of the wait does not prove the end of the conversion.
-    _conversionStarted = false;
-    _pendingMode = Mode::POWER_DOWN;
-    return true;
-  }
-  if (_staleLooks < STALE_LOOKS) {
+    _endShot(true);  // The end of the wait does not prove the end of the conversion.
+  } else if (_staleLooks < STALE_LOOKS) {
     return false;
   }
   _startWait();
@@ -1987,6 +2017,9 @@ Status OPT4001::_probeReadiness() {
     }
     _oneShotUnproven = false;
     _pendingMode = mode;
+    if (mode == Mode::CONTINUOUS) {
+      _endShot(false);  // The trigger never arrived, or a later write replaced it.
+    }
   } else if (_lastFreshCounterValid) {
     const Status st = _readRegister16Tracked(cmd::REG_RESULT_LSB_CRC, raw);
     if (!st.ok()) {
@@ -2613,10 +2646,10 @@ Status OPT4001::_pollReadJob(uint8_t& remainingInstructions) {
       _pollReadDeadlineArmed = true;
     }
     if (elapsedSince(nowMs, _pollReadStartMs) >= _readTimeoutMs()) {
-      if (_config.mode != Mode::CONTINUOUS && !_oneShotUnproven) {
-        _conversionStarted = false;
-        _pendingMode = Mode::POWER_DOWN;
+      if (_pendingMode != Mode::POWER_DOWN && !_oneShotUnproven) {
+        _endShot(true);
       }
+      _startWait();
       return _finishPollJob(Status::Error(Err::TIMEOUT, "Fresh read job timeout"));
     }
     if (remainingInstructions == 0U) {
@@ -3034,6 +3067,10 @@ void OPT4001::_observeHostMs(uint32_t nowMs) {
     _readinessRetryArmed = false;
   }
   _hostMs = nowMs;
+  if (_retryNeedsTime) {
+    _readinessRetryMs = nowMs;
+    _retryNeedsTime = false;
+  }
   if (_waitNeedsTime) {
     // Moving the start of a wait forward only delays readiness. The cached
     // sample stamp is deliberately NOT moved: an arbitrarily old sample would

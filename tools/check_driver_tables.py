@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """Compare the driver tables with the code.
 
-1. Every constant of CommandTable.h stands as a literal number in the native test.
+1. Every constant of CommandTable.h stands as a literal number in the native
+   test, and no list is compared with itself.
 2. The header table of writing calls names exactly the calls that write.
 3. Every chip function of the data sheet has its README row, and each row names
    existing calls or says why there is none.
-4. Every declared public call has a definition.
+4. Every declared call has a definition in the class.
 
 The check then breaks its own input in memory. Each fault must be found.
 """
@@ -30,7 +31,7 @@ CALL_RE = re.compile(r"\b(\w+)\s*\(")
 NAME_RE = re.compile(r"(\w+)\(\)")
 DECLARATION_RE = re.compile(r"\b(\w+)\([^;{}()]*\)(?: const)?\s*;")
 DEFINITION_RE = re.compile(
-    r"^[\w:]+(?: [\w:]+)* \*?(?:OPT4001::)?(\w+)\([^;{}()]*\)(?: const)? \{", re.MULTILINE
+    r"^[\w:]+(?: [\w:]+)* \*?OPT4001::(\w+)\([^;{}()]*\)(?: const)? \{", re.MULTILINE
 )
 
 # TI SBOS993A, read independently of the README: section and function with the
@@ -98,7 +99,10 @@ def check_constants() -> int:
     # Lists and floats are compared with literal numbers below the rows.
     lists = {a or b for a, b in LIST_RE.findall(table)}
     after_rows = read(TEST).split("CONSTANT(BUS_TIMEOUT_MS", 1)[-1].split("\n}\n", 1)[0]
-    compare("lists in the test table", lists, set(re.findall(r"cmd::(\w+)", after_rows)))
+    names = re.findall(r"cmd::(\w+)", after_rows)
+    compare("lists in the test table", lists, set(names))
+    if len(names) != len(set(names)):
+        fail("a list stands twice in the test table, so it can be its own expected value")
     return len(rows) + len(lists)
 
 
@@ -165,11 +169,8 @@ def check_definitions(header_code: str) -> int:
     code = header_code + without_comments(read("include/OPT4001/Config.h"))
     code = re.sub(r"\{[^{}]*\}", "{}", code)  # An inline body is no declaration.
     declared = collections.Counter(DECLARATION_RE.findall(code))
-    # Local helpers of the unnamed namespace can have the name of a public call.
-    source = read("src/OPT4001.cpp").split("\n}  // namespace\n", 1)
-    if len(source) != 2:
-        fail("the end of the unnamed namespace was not found")
-    defined = collections.Counter(DEFINITION_RE.findall(without_comments(source[1])))
+    source = without_comments(read("src/OPT4001.cpp"))
+    defined = collections.Counter(DEFINITION_RE.findall(source))
     if not declared or declared - defined:
         fail(f"declared without a definition: {sorted(declared - defined)}")
     return sum(declared.values())
@@ -223,6 +224,11 @@ def main() -> int:
                   "definition: ['conversionReady']")
         must_find(source, r"^Status OPT4001::startConversion\(\)", "Status OPT4001::other()",
                   "definition: ['startConversion']")
+        must_find(source, r"^uint8_t OPT4001::sampleCounterDelta\(", "uint8_t sampleCounterDelta(",
+                  "definition: ['sampleCounterDelta']")
+        must_find(TEST, r"_ARRAY\(timeUs, ", "_ARRAY(cmd::CONVERSION_TIME_US, ", "stands twice")
+        must_find(TEST, r"const uint32_t timeUs\[\] = \{[^}]*\}",
+                  "const uint32_t* timeUs = cmd::CONVERSION_TIME_US", "stands twice")
     except CheckFailed as error:
         print(f"Driver table check FAILED: {error}")
         return 1

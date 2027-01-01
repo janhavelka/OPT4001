@@ -20,7 +20,8 @@ for timing, recovery and error handling.
 
 3. Fresh-sample readiness requires hardware evidence.
    A driver one-shot completes when the device clears CONFIGURATION bits 5:4
-   after a confirmed trigger (TI SBOS993A §8.4.1, Figure 8-3). An older
+   after a confirmed trigger (TI SBOS993A §8.4.1, Figure 8-3). This comes from
+   the data sheet and is not yet proven on a real part. An older
    result can change the counter or set FLAGS. Neither proves completion.
    If a write may have started or stopped a shot, the driver checks the mode
    immediately on the next probe or trigger. Zero then leaves completion

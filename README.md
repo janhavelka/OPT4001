@@ -161,6 +161,7 @@ If a failed trigger may have arrived, the next check or start reads the mode
 immediately. A nonzero mode confirms activity. Zero allows a new start
 without crediting a result to the failed trigger. A read returns `TIMEOUT`
 once if no measurement arrives within four one-shot times plus one second.
+In continuous mode it also needs 16 looks in a row without a new sample.
 Set `Config::clockStepMs` if the clock advances in steps above 1 ms, for
 example 10 for a FreeRTOS tick clock at 100 Hz.
 

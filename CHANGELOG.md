@@ -42,10 +42,17 @@ do not represent published releases.
   leads back to `READY`, and `offlineThreshold = 0` switches the label off.
   The application controls recovery. `probe()` remains independent of health.
 - A fresh read returns `TIMEOUT` once if no measurement arrives within four
-  one-shot times plus one second.
+  one-shot times plus one second. In continuous mode it also needs 16 looks in
+  a row without a new sample.
+- The start after a one-shot that did not end writes power-down and triggers
+  only if the mode field reads zero. Otherwise it returns `BUSY`.
+- A raw write of a one-shot mode counts as a running one-shot.
 - `getThresholds()` only reads. It no longer replaces the desired thresholds.
-- Burst jobs with `IntConfig::FIFO_FULL` wait one clock step longer. Set the
-  new `Config::clockStepMs` if the clock advances in steps above 1 ms.
+- Burst jobs with `IntConfig::FIFO_FULL` wait whole clock steps that cover four
+  conversions, plus one step. Set the new `Config::clockStepMs` if the clock
+  advances in steps above 1 ms. `writeIntConfiguration()` starts this wait too.
+- While `startAttach()` runs, the start of another poll job returns `BUSY`. It
+  returned `NOT_INITIALIZED` before.
 - Burst framing follows the last confirmed hardware setting. Synchronous
   reads fall back to individual registers if burst mode is uncertain.
   Poll read jobs require confirmed burst mode.

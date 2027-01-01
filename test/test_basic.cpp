@@ -53,6 +53,7 @@ struct FakeBus {
   uint32_t blockStartMs = 0;
   uint32_t timeoutAfterWrite = 0;
   bool ignoreOverlappingTrigger = false;
+  bool ignoreStop = false;
   uint32_t failWriteCall = 0;
   Status indexedWriteError = Status::Error(Err::I2C_ERROR, "forced indexed write error", -22);
   bool timeoutAfterLowStore = false;
@@ -149,6 +150,9 @@ Status fakeWrite(uint8_t addr, const uint8_t* data, size_t len, uint32_t, void* 
     if (bus->ignoreOverlappingTrigger && reg == 0x0A &&
         ((value & 0x30) == 0x10 || (value & 0x30) == 0x20) &&
         ((bus->registers[0x0A] & 0x30) == 0x10 || (bus->registers[0x0A] & 0x30) == 0x20)) {
+      return Status::Ok();
+    }
+    if (bus->ignoreStop && reg == 0x0A && (value & 0x30) == 0) {
       return Status::Ok();
     }
     if (reg != cmd::REG_FLAGS) {
@@ -3269,6 +3273,115 @@ void test_tick_expires_one_shot_with_unread_retained_flag() {
   TEST_ASSERT_FALSE(dev.hasSample());
 }
 
+// Counter 6 was seen but never read. The shot behind it ends without a result.
+void test_expired_shot_is_reported_before_an_unread_result() {
+  FakeBus bus;
+  bus.autoCompleteConversions = false;
+  OPT4001::OPT4001 dev;
+  TEST_ASSERT_TRUE(dev.begin(makeConfig(bus)).ok());
+  Sample sample;
+  for (uint8_t counter : {5, 6}) {
+    TEST_ASSERT_TRUE(dev.startConversion().inProgress());
+    bus.nowMs += 101;
+    seedSample(bus, 0, 0, 0x12345, counter);
+    bus.registers[0x0A] &= 0xFFCF;
+    if (counter == 5) TEST_ASSERT_TRUE(dev.readSample(sample).ok());
+  }
+  TEST_ASSERT_TRUE(dev.conversionReady());
+  TEST_ASSERT_TRUE(dev.startConversion().inProgress());
+  bus.nowMs += 1404;  // 4 * 101 ms + 1000 ms
+  dev.tick(0);
+  bus.nowMs += 6;
+  sample.resultReg = 0xCAFE;
+  const uint32_t reads = bus.readCalls;
+  TEST_ASSERT_TRUE(dev.readSample(sample).is(Err::TIMEOUT));
+  TEST_ASSERT_EQUAL_HEX16(0xCAFE, sample.resultReg);
+  TEST_ASSERT_EQUAL_UINT32(reads, bus.readCalls);
+  TEST_ASSERT_TRUE(dev.readSample(sample).ok());  // The end is reported once.
+  TEST_ASSERT_EQUAL_UINT8(6, sample.counter);
+}
+
+// SBOS993A 8.4.1: a trigger during a measurement is ignored.
+void test_start_after_an_expired_shot_stops_it_first() {
+  enum { START, TICK, READ, JOB, WAYS };
+  for (uint32_t wait : {1404U, 2160000000U}) {  // The limit, 25 days.
+    for (int way = START; way < WAYS; ++way) {
+      for (bool typed : {false, true}) {
+        FakeBus bus;
+        bus.autoCompleteConversions = false;
+        bus.ignoreOverlappingTrigger = true;
+        OPT4001::OPT4001 dev;
+        TEST_ASSERT_TRUE(dev.begin(makeConfig(bus)).ok());
+        TEST_ASSERT_TRUE(dev.startConversion().inProgress());
+        Sample sample;
+        if (way == JOB) {
+          TEST_ASSERT_TRUE(dev.startReadSample().inProgress());
+          TEST_ASSERT_TRUE(dev.poll(0).inProgress());
+        }
+        bus.nowMs += wait;
+        if (way == TICK) dev.tick(0);
+        if (way == READ) TEST_ASSERT_TRUE(dev.readSample(sample).is(Err::TIMEOUT));
+        if (way == JOB) TEST_ASSERT_TRUE(dev.poll(0).is(Err::TIMEOUT));
+
+        const auto start = [&] {
+          return typed ? dev.writeConfiguration(0x3218) : dev.startConversion(Mode::ONE_SHOT_FORCED_AUTO);
+        };
+        const uint32_t writes = bus.writeCalls;
+        bus.failWriteCall = writes + 1;
+        assertStatusSame(bus.indexedWriteError, start());
+        TEST_ASSERT_EQUAL_HEX16(0x3228, bus.registers[0x0A]);
+        // No trigger while the sensor shows a running shot.
+        bus.ignoreStop = true;
+        TEST_ASSERT_TRUE(start().is(Err::BUSY));
+        TEST_ASSERT_TRUE(start().is(Err::BUSY));
+        TEST_ASSERT_EQUAL_UINT32(writes + 2, bus.writeCalls);
+        TEST_ASSERT_EQUAL_HEX16(0x3228, bus.registers[0x0A]);
+        bus.ignoreStop = false;
+        bus.nowMs += wait;
+        TEST_ASSERT_TRUE(start().inProgress());
+        TEST_ASSERT_EQUAL_HEX16(0x3218, bus.registers[0x0A]);  // It was not ignored.
+        TEST_ASSERT_EQUAL_UINT32(writes + 4, bus.writeCalls);
+        TEST_ASSERT_TRUE(start().is(Err::BUSY));
+        TEST_ASSERT_EQUAL_UINT32(writes + 4, bus.writeCalls);
+
+        // A shot that ended needs no stop.
+        bus.registers[0x0A] &= 0xFFCF;
+        bus.nowMs += 101;
+        seedSample(bus, 0, 0, 0x12345, 1);
+        TEST_ASSERT_TRUE(dev.readSample(sample).ok());
+        TEST_ASSERT_TRUE(start().inProgress());
+        TEST_ASSERT_EQUAL_UINT32(writes + 5, bus.writeCalls);
+
+        // Nor does one that a setting has stopped.
+        bus.nowMs += wait;
+        TEST_ASSERT_TRUE(dev.readSample(sample).is(Err::TIMEOUT));
+        TEST_ASSERT_TRUE(dev.powerDown().ok());
+        TEST_ASSERT_TRUE(start().inProgress());
+        TEST_ASSERT_EQUAL_UINT32(writes + 7, bus.writeCalls);
+      }
+    }
+  }
+}
+
+void test_raw_trigger_is_a_running_shot() {
+  FakeBus bus;
+  bus.autoCompleteConversions = false;
+  bus.ignoreOverlappingTrigger = true;
+  OPT4001::OPT4001 dev;
+  TEST_ASSERT_TRUE(dev.begin(makeConfig(bus)).ok());
+  TEST_ASSERT_TRUE(dev.writeRegister16(0x0A, 0x3228).ok());
+  const uint32_t writes = bus.writeCalls;
+  TEST_ASSERT_TRUE(dev.startConversion().is(Err::BUSY));
+  TEST_ASSERT_TRUE(dev.writeConfiguration(0x3218).is(Err::BUSY));
+  TEST_ASSERT_EQUAL_UINT32(writes, bus.writeCalls);
+  bus.nowMs += 101;
+  seedSample(bus, 0, 0, 0x12345, 1);
+  bus.registers[0x0A] &= 0xFFCF;
+  Sample sample;
+  TEST_ASSERT_TRUE(dev.readSample(sample).ok());
+  TEST_ASSERT_TRUE(dev.startConversion().inProgress());
+}
+
 void test_failed_recovery_preserves_trusted_counter() {
   for (uint32_t write = 1; write <= 4; ++write) {
     FakeBus bus;
@@ -6343,6 +6456,8 @@ void test_drv013_rejected_starts_and_competing_busy() {
   const Status attaching = dev.startAttach();
   TEST_ASSERT_TRUE(attaching.inProgress());
   TEST_ASSERT_TRUE(dev.startReadSample().is(Err::BUSY));
+  TEST_ASSERT_TRUE(dev.startReadBurst().is(Err::BUSY));
+  TEST_ASSERT_TRUE(dev.startResetAndReapply().is(Err::BUSY));
   TEST_ASSERT_TRUE(dev.startConfigureMeasurement(Range::AUTO, ConversionTime::MS_100,
                    Mode::CONTINUOUS).is(Err::BUSY));
   assertStatusSame(attaching, dev.lastPollStatus());
@@ -6509,6 +6624,39 @@ void test_fifo_gate_lasts_whole_clock_steps_plus_one() {
 }
 
 // Without a clock hook the time of the poll that wrote is older than the write.
+void test_fifo_gate_starts_after_a_direct_int_write() {
+  for (bool clock : {false, true}) {
+    for (bool cached : {false, true}) {
+      FakeBus bus;
+      bus.transferMs = 1;
+      Config cfg = makeFifoConfig(bus);
+      cfg.intConfig = IntConfig::THRESHOLD;
+      if (!clock) cfg.nowMs = nullptr;
+      OPT4001::OPT4001 dev;
+      TEST_ASSERT_TRUE(dev.begin(cfg).ok());
+      bus.nowMs += 10;
+      dev.tick(bus.nowMs);
+      TEST_ASSERT_TRUE(dev.writeIntConfiguration(0x801D).ok());
+      const uint32_t written = bus.nowMs;
+      bus.registers[0x0C] = 0x0004;
+      seedSample(bus, 0, 0, 0x12345, 1);
+      if (cached) {
+        Flags flags;
+        TEST_ASSERT_TRUE(dev.readFlags(flags).ok() && flags.conversionReady);
+      }
+      TEST_ASSERT_TRUE(dev.startReadBurst().inProgress());
+      const uint32_t reads = bus.readCalls;
+      for (uint32_t ms = cached ? 1 : 0; ms < 5; ++ms) {
+        bus.nowMs = written + ms;
+        TEST_ASSERT_TRUE(dev.poll(bus.nowMs, 2).inProgress());
+        TEST_ASSERT_EQUAL_UINT32(reads, bus.readCalls);
+      }
+      bus.nowMs = written + 6;  // One step later: without a hook the wait starts with the first time.
+      TEST_ASSERT_TRUE(dev.poll(bus.nowMs, 2).ok());
+    }
+  }
+}
+
 void test_fifo_gate_without_clock_hook_starts_with_the_next_time() {
   FakeBus bus;
   Config cfg = makeFifoConfig(bus);
@@ -6657,9 +6805,47 @@ void test_tick_waits_after_a_failed_transfer() {
   }
 }
 
+// The time that the caller gives is older than the failed transfer.
+void test_tick_pause_starts_with_the_next_caller_time() {
+  FakeBus bus;
+  bus.autoCompleteConversions = false;
+  Config cfg = makeConfig(bus);
+  cfg.nowMs = nullptr;
+  cfg.mode = Mode::CONTINUOUS;
+  OPT4001::OPT4001 dev;
+  TEST_ASSERT_TRUE(dev.begin(cfg).ok());
+  dev.tick(0);
+  bus.readStatus = Status::Error(Err::I2C_TIMEOUT, "no answer after 10 ms");
+  const uint32_t reads = bus.readCalls;
+  const struct { uint32_t nowMs, reads; } ticks[] = {{100, 1}, {110, 1}, {115, 1}, {116, 2}, {126, 2}, {132, 3}};
+  for (const auto& t : ticks) {
+    dev.tick(t.nowMs);
+    TEST_ASSERT_EQUAL_UINT32(reads + t.reads, bus.readCalls);
+  }
+}
+
+void test_read_job_timeout_starts_a_new_wait() {
+  FakeBus bus;
+  bus.autoCompleteConversions = false;
+  Config cfg = makeConfig(bus);
+  cfg.mode = Mode::CONTINUOUS;
+  OPT4001::OPT4001 dev;
+  TEST_ASSERT_TRUE(dev.begin(cfg).ok());
+  TEST_ASSERT_TRUE(dev.startReadSample().inProgress());
+  const uint32_t reads = bus.readCalls;
+  for (int ms = 0; ms < 260; ms += 10, bus.nowMs += 10) TEST_ASSERT_TRUE(dev.poll(0).inProgress());
+  TEST_ASSERT_EQUAL_UINT32(reads + 16, bus.readCalls);  // From 100 ms on.
+  bus.nowMs += 1404 - 260;
+  TEST_ASSERT_TRUE(dev.poll(0).is(Err::TIMEOUT));
+  Sample sample;
+  TEST_ASSERT_TRUE(dev.readSample(sample).is(Err::MEASUREMENT_NOT_READY));
+}
+
 // The first readiness check of continuous mode reads FLAGS and so clears it.
 void test_flags_cleared_by_a_readiness_check_are_still_reported() {
-  for (bool reset : {false, true}) {
+  enum { NOTHING, RESET, RECOVER, WAYS };
+  for (int way = NOTHING; way < WAYS; ++way) {
+    const bool reset = way == RESET;
     FakeBus bus;
     Config cfg = makeConfig(bus);
     cfg.mode = Mode::CONTINUOUS;
@@ -6674,7 +6860,8 @@ void test_flags_cleared_by_a_readiness_check_are_still_reported() {
     uint16_t raw = 0;
     TEST_ASSERT_TRUE(dev.readRegister16(0x0C, raw).ok());
     TEST_ASSERT_EQUAL_HEX16(0x0001, raw);
-    if (reset) TEST_ASSERT_TRUE(dev.resetAndReapply().ok());
+    if (way == RESET) TEST_ASSERT_TRUE(dev.resetAndReapply().ok());
+    if (way == RECOVER) TEST_ASSERT_TRUE(dev.recover().ok());
     Flags flags;
     TEST_ASSERT_TRUE(dev.readFlags(flags).ok());
     TEST_ASSERT_EQUAL_HEX16(reset ? 0x0000 : 0x000A, flags.raw);
@@ -7036,15 +7223,15 @@ static void checkStateIsLost(OPT4001::OPT4001& dev, FakeBus& bus) {
     TEST_ASSERT_TRUE(readByPath(dev, static_cast<ReadPath>(path), sample).is(Err::CONFIG_UNKNOWN));
   }
   TEST_ASSERT_TRUE(dev.readSampleSlot(3, sample).is(Err::CONFIG_UNKNOWN));
-  TEST_ASSERT_TRUE(dev.readBlocking(sample, 10).is(Err::CONFIG_UNKNOWN));
+  for (uint32_t timeoutMs : {0, 10}) {
+    TEST_ASSERT_TRUE(dev.readBlocking(sample, timeoutMs).is(Err::CONFIG_UNKNOWN));
+  }
   TEST_ASSERT_EQUAL_HEX16(0xCAFE, sample.resultReg);
   bool ready = true;
   TEST_ASSERT_TRUE(dev.conversionReady(ready).is(Err::CONFIG_UNKNOWN));
   TEST_ASSERT_FALSE(ready);
-  if (dev.getMode() == Mode::POWER_DOWN) {
-    TEST_ASSERT_TRUE(dev.startConversion().is(Err::CONFIG_UNKNOWN));
-    TEST_ASSERT_TRUE(dev.writeConfiguration(0x3228).is(Err::CONFIG_UNKNOWN));
-  }
+  TEST_ASSERT_TRUE(dev.startConversion().is(Err::CONFIG_UNKNOWN));
+  TEST_ASSERT_TRUE(dev.writeConfiguration(0x3228).is(Err::CONFIG_UNKNOWN));
   dev.tick(bus.nowMs);
   TEST_ASSERT_EQUAL_UINT32(transfers, bus.readCalls + bus.writeCalls);
   TEST_ASSERT_TRUE(dev.hardwareConfigDirty());
@@ -7123,6 +7310,56 @@ void test_invalidate_device_state_refuses_until_a_full_apply() {
   TEST_ASSERT_TRUE(dev.invalidateDeviceState().ok());
   TEST_ASSERT_TRUE(dev.powerDown().ok());
   checkStateIsLost(dev, bus);
+}
+
+// The sensor never got the trigger and goes on measuring.
+void test_lost_one_shot_write_leaves_continuous_mode_readable() {
+  for (ReadPath path : {ReadPath::SAMPLE, ReadPath::SAMPLE_JOB}) {
+    FakeBus bus;
+    bus.autoCompleteConversions = false;
+    Config cfg = makeConfig(bus);
+    cfg.mode = Mode::CONTINUOUS;
+    OPT4001::OPT4001 dev;
+    TEST_ASSERT_TRUE(dev.begin(cfg).ok());
+    bus.writeStatus = Status::Error(Err::I2C_TIMEOUT, "not delivered");
+    TEST_ASSERT_TRUE(dev.writeConfiguration(0x3228).is(Err::I2C_TIMEOUT));
+    bus.writeStatus = Status::Ok();
+    Sample sample;
+    for (uint8_t counter : {1, 2, 3}) {
+      bus.nowMs += 100;
+      seedSample(bus, 0, 0, 0x12345, counter);
+      bus.registers[0x0C] = 4;
+      Status st = readByPath(dev, path, sample);
+      if (counter == 1) {  // This look finds out which mode the sensor is in.
+        TEST_ASSERT_TRUE(st.is(Err::MEASUREMENT_NOT_READY) || st.inProgress());
+        bus.nowMs += 6;
+        st = path == ReadPath::SAMPLE ? dev.readSample(sample) : dev.poll(0, 255);
+        if (path == ReadPath::SAMPLE_JOB) TEST_ASSERT_TRUE(dev.getLastSample(sample).ok());
+      }
+      TEST_ASSERT_TRUE(st.ok());
+      TEST_ASSERT_EQUAL_UINT8(counter, sample.counter);
+    }
+    // No more samples: the limit still works.
+    for (int look = 1; look < 16; ++look) {
+      bus.nowMs += 100;
+      TEST_ASSERT_TRUE(dev.readSample(sample).is(Err::MEASUREMENT_NOT_READY));
+    }
+    bus.nowMs += 100;
+    TEST_ASSERT_TRUE(dev.readSample(sample).is(Err::TIMEOUT));
+  }
+}
+
+void test_invalidate_during_an_attach_is_busy() {
+  FakeBus bus;
+  OPT4001::OPT4001 dev;
+  TEST_ASSERT_TRUE(dev.bind(makeConfig(bus)).ok());
+  TEST_ASSERT_TRUE(dev.startAttach().inProgress());
+  AlertResponse answer;
+  TEST_ASSERT_TRUE(dev.invalidateDeviceState().is(Err::BUSY));
+  TEST_ASSERT_TRUE(dev.readAlertResponse(answer).is(Err::BUSY));
+  TEST_ASSERT_TRUE(dev.lastPollStatus().inProgress());
+  TEST_ASSERT_EQUAL_UINT32(0, bus.readCalls + bus.writeCalls);
+  TEST_ASSERT_TRUE(dev.poll(0, 255).ok());
 }
 
 // One setting that differs ends the trust in all of them (D11).
@@ -7627,6 +7864,10 @@ int main() {
   RUN_TEST(test_reconfigure_when_ready_survives);
   RUN_TEST(test_one_shot_ownership_survives_stale_flags_after_power_down);
   RUN_TEST(test_tick_expires_one_shot_with_unread_retained_flag);
+  RUN_TEST(test_expired_shot_is_reported_before_an_unread_result);
+  RUN_TEST(test_start_after_an_expired_shot_stops_it_first);
+  RUN_TEST(test_raw_trigger_is_a_running_shot);
+  RUN_TEST(test_lost_one_shot_write_leaves_continuous_mode_readable);
   RUN_TEST(test_failed_recovery_preserves_trusted_counter);
   RUN_TEST(test_identity_and_power_down_failures_preserve_freshness);
   RUN_TEST(test_reset_recovery_and_new_binding_accept_same_first_counter);
@@ -7673,12 +7914,15 @@ int main() {
   RUN_TEST(test_sample_age_of_an_older_time_is_zero);
   RUN_TEST(test_blocking_wait_survives_a_clock_step_back);
   RUN_TEST(test_fifo_gate_lasts_whole_clock_steps_plus_one);
+  RUN_TEST(test_fifo_gate_starts_after_a_direct_int_write);
   RUN_TEST(test_fifo_gate_without_clock_hook_starts_with_the_next_time);
   RUN_TEST(test_older_caller_time_starts_no_wait);
   RUN_TEST(test_one_shot_that_never_ends_reports_timeout_once);
   RUN_TEST(test_result_behind_a_slow_look_is_no_timeout);
   RUN_TEST(test_continuous_mode_without_new_samples_reports_timeout);
   RUN_TEST(test_tick_waits_after_a_failed_transfer);
+  RUN_TEST(test_tick_pause_starts_with_the_next_caller_time);
+  RUN_TEST(test_read_job_timeout_starts_a_new_wait);
   RUN_TEST(test_flags_cleared_by_a_readiness_check_are_still_reported);
   RUN_TEST(test_outputs_stay_unchanged_when_a_read_gives_nothing);
   RUN_TEST(test_half_read_register_block_leaves_the_buffer_alone);
@@ -7689,6 +7933,7 @@ int main() {
   RUN_TEST(test_lux_units_have_literal_values);
   RUN_TEST(test_command_table_matches_the_data_sheet);
   RUN_TEST(test_invalidate_device_state_refuses_until_a_full_apply);
+  RUN_TEST(test_invalidate_during_an_attach_is_busy);
   RUN_TEST(test_readback_that_differs_ends_the_trust);
   RUN_TEST(test_running_one_shot_and_raw_writes_are_no_restart);
   RUN_TEST(test_zero_result_is_checked_for_a_restart);

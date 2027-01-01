@@ -37,8 +37,8 @@ one place. Per-method contracts live as Doxygen comments in
   that error and the sensor state is lost, see the next section. Reset clears
   both result words to zero (TI SBOS993A §8.5.2.3, p. 23 and §§8.6.1.1–2, p. 26).
 - `powerDown()` is the explicit error-reporting one-write shutdown. `end()`
-  makes one power-down attempt in every state, ignores its result and moves to
-  `UNINIT`. Use `unbind()` when the owner requires a bus-silent path.
+  makes one power-down attempt if the driver is initialized, also in
+  `OFFLINE`, ignores its result and moves to `UNINIT`. Use `unbind()` when the owner requires a bus-silent path.
 
 ## Lost Sensor State
 
@@ -158,15 +158,17 @@ first poll, including time spent awaiting owner scheduling. Each read job
 checks the deadline before each transfer, even in a batch. A transfer already
 in flight may finish late and count. The transport timeout still applies.
 The same bound limits a confirmed one-shot. The first read after it returns
-`TIMEOUT`, also if `tick()` found the end. `startConversion()` can start the
-next one. Expiry gives up the wait without claiming a result or cancelling
-the physical conversion. In continuous mode a read returns `TIMEOUT` if the
+`TIMEOUT`, also if `tick()` found the end. Expiry gives up the wait without
+claiming a result or cancelling the physical conversion. The sensor ignores a
+trigger while it measures, so the next start first writes power-down and reads
+CONFIGURATION. If the mode is not zero, it returns `BUSY` without a trigger. In continuous mode a read returns `TIMEOUT` if the
 bound passed and 16 checks in a row found no new sample. One check proves
 nothing, because the counter repeats after 16 conversions. Then the wait
 starts again.
 
 `tick()` sends at most one transfer. After a failed one it waits for the
 retry interval, so a dead bus does not cost one transport timeout per loop.
+Without a clock hook this pause starts with the next time handed over.
 
 ## Freshness And Samples
 
@@ -190,7 +192,7 @@ result. Starting a new shot discards that evidence.
 
 If a failed trigger may have arrived, the shot is pending but unconfirmed.
 The same rule applies if another CONFIGURATION write may have interrupted
-it, including a raw write. The next readiness check or trigger request reads
+it, and after a raw write of a one-shot mode. The next readiness check or trigger request reads
 0x0A immediately. A nonzero mode confirms activity in the reported mode.
 A new trigger returns `BUSY`. Zero ends the wait without proving a result.
 Readiness is false, a read job ends with `MEASUREMENT_NOT_READY`, and a new
@@ -277,8 +279,10 @@ and leaves the active job's status unchanged.
 While a poll job is active, `tick()` skips readiness I2C. Synchronous fresh
 reads check initialization and poll ownership in that order before consulting
 readiness or waiting. An unfinished attach returns `NOT_INITIALIZED` and any
-other active job returns `BUSY`. A blocking read
-can still wait for an existing one-shot when no poll job owns it.
+other active job returns `BUSY`. `invalidateDeviceState()`,
+`readAlertResponse()` and the start of another job check the job first.
+A blocking read can still wait for an existing one-shot when no poll job owns
+it.
 
 Cancellation is bus-silent. If confirmed configuration or reset writes may
 have reached hardware, cancellation marks `hardwareConfigDirty`; a cancelled
@@ -292,7 +296,7 @@ pending one-shot or captured readiness. An idle start returns
 or last consumption, even with cached readiness or an INT hint
 (SBOS993A Table 8-2, p. 16). Only time shows that the history is new, so this
 wait lasts whole steps of `Config::clockStepMs` that cover four conversions,
-plus one step. Without a clock hook it starts with the next time handed to
+plus one step. `writeIntConfiguration()` starts it too. Without a clock hook it starts with the next time handed to
 `poll()` or `tick()`. An elapsed read-job deadline returns `TIMEOUT`
 and releases `pollBusy()`.
 

@@ -122,9 +122,11 @@ An unchanged, valid counter must not be delivered twice as fresh. A polled
 INT level can prompt a counter check but cannot prove freshness.
 
 To test power-down retention, return to `mode power` so each read triggers
-one conversion. Run `recover` to start a new driver counter sequence
-and issue `read 2`. Confirm in the trace that FLAGS supplied initial readiness
-and the second read used an advanced counter. Send `powerdown` and exclude
+one conversion. Issue `read 2`. Confirm in the trace that both reads checked
+CONFIGURATION until its mode bits 5:4 were zero, left FLAGS alone and returned
+different counters. That the sensor clears these bits after a one-shot is not
+yet proven on a real part, and every one-shot of the driver depends on it. So
+also read register 0x0A before and after a one-shot. Send `powerdown` and exclude
 an intervening conversion or trigger in the trace.
 Use `flags` once to capture the ready bit, then `tryread` immediately and
 again after 100 ms. Record whether ready survived the configuration write.
